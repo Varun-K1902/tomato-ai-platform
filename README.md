@@ -72,7 +72,7 @@ Any OpenAI SDK works: set `base_url` to `<address>/v1`.
 
 ## Feature status
 
-All of these are built. 148 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
+All of these are built. 154 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
 providers on the live link (Cloudflare, Gemini and Groq, 27 December 2026).
 
 | | Feature | Where to see it |
@@ -130,7 +130,7 @@ docker run --rm --network tomato-test_default -v "$PWD:/app:ro" tomato-platform 
 
 ```bash
 docker compose -p tomato-test -f docker-compose.test.yml up -d --build
-sh scripts/run_tests.sh                               # 148 tests, about a minute
+sh scripts/run_tests.sh                               # 154 tests, about a minute
 python -m scripts.verify_live https://your-address    # checks every point of the brief on a live address
 ```
 
@@ -156,7 +156,7 @@ This project was built with Claude Code (Claude Opus 5.6), which wrote most of t
 |---|---|---|
 | Plan | Compared designs, tools and free providers | A second AI reviewer found 12 problems in the plan, all handled before coding |
 | Cache | First idea was a similarity threshold | A measurement showed that opposite questions score 0.99, so the design changed |
-| Code | Wrote the services | 148 tests with fake providers, 21 checks with real ones |
+| Code | Wrote the services | 154 tests with fake providers, 21 checks with real ones |
 | Admin site | A separate AI agent wrote the pages | Reviewed for unsafe HTML, used in a real browser |
 | Speed | Found and fixed slow spots | Load test before and after each change |
 

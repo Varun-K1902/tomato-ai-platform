@@ -34,7 +34,7 @@ Solid lines are on the path of a request. Dotted lines happen later.
 | `trace-worker` | Moves traces and usage from Redis to Postgres | Reports are late, nothing is lost while Redis has room |
 | `eval-worker` | Prompt evals, shadow comparisons, a little demo traffic | Evals wait in the queue |
 | `agent` | Refund agent with four tools | Only the agent stops |
-| `redis` | Limits, budgets, breaker, exact cache, queues | Limits fall back to each process, budgets are not enforced, traces are dropped and counted |
+| `redis` | Limits, budgets, breaker, exact cache, queues | Limits fall back to each process, budgets are not enforced, traces wait in the gateway's memory |
 | `postgres` | Everything that must last | Known keys keep working from cached settings for up to 5 minutes, similar-question lookups are skipped |
 
 All five Python services use one image. `docker-compose.yml` chooses which program each container runs.
@@ -58,8 +58,13 @@ Read `ChatPipeline.handle()` in [gateway/pipeline.py](gateway/pipeline.py). It i
 13. Put the trace in a queue in memory.
 
 **The hot path ends at step 13**, at `self.background.publish("traces", ...)`. That call only adds to a queue in memory.
-A separate task sends the queue to Redis, and the trace worker writes to Postgres. If Redis is slow the queue holds
-10,000 traces. After that new traces are dropped and counted in `/healthz`. A request is never delayed by its trace.
+A separate task sends the queue to Redis, and the trace worker writes to Postgres. If Redis is away, the task keeps trying
+and the queue holds 10,000 traces. After that new traces are dropped and counted in `/healthz`. A request is never delayed by
+its trace.
+
+**A busy gateway does less optional work.** With more than 10 requests open, it starts one embedding at a time and waits at
+most 20 ms for it. Without the embedding, the cache only finds questions with exactly the same words, and blocked topics are
+all checked by a model. So a stream is not held back, and no safety check is skipped. We give up some cache savings at peak.
 
 ## Decisions worth questioning
 
@@ -189,8 +194,8 @@ erDiagram
 ## What breaks first at 10 times the traffic
 
 1. **The providers' rate limits.** Free plans allow between 10 and 300 requests a minute. Paid plans are the fix, not code.
-2. **The gateway's processor, because of embeddings.** One takes 10 to 20 ms. A busy gateway already gives up on slow lookups
-   and treats them as misses. Next step: move embeddings to their own service and run several gateways. Gateways keep
+2. **The gateway's processor, because of embeddings.** One takes 10 to 20 ms, so a busy gateway already does fewer of
+   them and saves less money. Next step: move embeddings to their own service and run several gateways. Gateways keep
    their shared state in Redis, so this needs no redesign.
 3. **Writing traces to Postgres.** The queue absorbs peaks. Next step: split the table by day, then ClickHouse.
 4. **Redis**, much later. The keys are already separated by team, so they can be spread over several machines.

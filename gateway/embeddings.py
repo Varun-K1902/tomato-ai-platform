@@ -6,47 +6,57 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from gateway.load import Load
+
 MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-QUICK_THREADS = 2           # for work a caller is waiting for
-MAX_SAVES_WAITING = 100
+THREADS = 2
+LOW_PRIORITY = 5            # Linux: streams get the processor first (0 is normal, 19 is lowest)
 REMEMBER = 2000             # recent results, because the topic check, cache lookup and cache save use the same text
+
+# Embeddings are optional work and streams are not. So a busy gateway waits less for them, and starts fewer.
+QUIET_SECONDS, BUSY_SECONDS = 1.0, 0.02
+QUIET_LIMIT, BUSY_LIMIT = 100, 1
 
 
 class Embedder:
-    def __init__(self) -> None:
+    def __init__(self, load: Load):
         from fastembed import TextEmbedding  # slow import, only needed by the gateway
+        self.load = load
         self.model = TextEmbedding(MODEL_NAME, cache_dir=os.getenv("EMBEDDING_CACHE", "models"), threads=1)
-        self.quick_pool = ThreadPoolExecutor(QUICK_THREADS, thread_name_prefix="embed")
-        self.save_pool = ThreadPoolExecutor(1, thread_name_prefix="embed-save")  # saves never delay a lookup
-        self.saves_waiting = 0
+        self.pool = ThreadPoolExecutor(THREADS, "embed", os.nice, (LOW_PRIORITY,))
         self.recent: OrderedDict[str, list[float]] = OrderedDict()
-        self._compute(["warm up"])
+        self.running: dict[str, asyncio.Task] = {}
+        self._compute("warm up")
 
-    def _compute(self, texts: list[str]) -> list[list[float]]:
-        vectors = np.array(list(self.model.embed(texts)))
-        return (vectors / np.linalg.norm(vectors, axis=1, keepdims=True)).tolist()
-
-    async def _embed_with(self, pool: ThreadPoolExecutor, texts: list[str]) -> list[list[float]]:
-        found = {text: self.recent[text] for text in texts if text in self.recent}
-        missing = [text for text in texts if text not in found]
-        if missing:
-            vectors = await asyncio.get_running_loop().run_in_executor(pool, self._compute, missing)
-            found |= dict(zip(missing, vectors))
-            self.recent |= dict(zip(missing, vectors))
-            while len(self.recent) > REMEMBER:
-                self.recent.popitem(last=False)
-        return [found[text] for text in texts]
+    async def embed_in_time(self, texts: list[str]) -> list[list[float]]:
+        """For work a caller is waiting for. Raises TimeoutError when it takes too long."""
+        async with asyncio.timeout(BUSY_SECONDS if self.load.is_busy() else QUIET_SECONDS):
+            return await self.embed(texts)
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        """For work a caller is waiting for: the topic check and the cache lookup."""
-        return await self._embed_with(self.quick_pool, texts)
+        """Raises TimeoutError when too much is already in progress."""
+        return await asyncio.gather(*(self._embed_one(text) for text in texts))
 
-    async def embed_for_saving(self, text: str) -> list[float] | None:
-        """Runs after the caller has their answer. Returns None if far too much is waiting."""
-        if self.saves_waiting >= MAX_SAVES_WAITING:
-            return None
-        self.saves_waiting += 1
+    async def _embed_one(self, text: str) -> list[float]:
+        if text in self.recent:
+            return self.recent[text]
+        if text not in self.running:
+            if len(self.running) >= (BUSY_LIMIT if self.load.is_busy() else QUIET_LIMIT):
+                raise TimeoutError("no room for another embedding")
+            self.running[text] = asyncio.create_task(self._run(text))
+        # shield: if this caller stops waiting, the work still finishes, and the cache save can use the result
+        return await asyncio.shield(self.running[text])
+
+    async def _run(self, text: str) -> list[float]:
         try:
-            return (await self._embed_with(self.save_pool, [text]))[0]
+            vector = await asyncio.get_running_loop().run_in_executor(self.pool, self._compute, text)
+            self.recent[text] = vector
+            if len(self.recent) > REMEMBER:
+                self.recent.popitem(last=False)
+            return vector
         finally:
-            self.saves_waiting -= 1
+            del self.running[text]
+
+    def _compute(self, text: str) -> list[float]:
+        vector = next(iter(self.model.embed([text])))
+        return (vector / np.linalg.norm(vector)).tolist()

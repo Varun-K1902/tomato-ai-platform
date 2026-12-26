@@ -6,7 +6,8 @@ import logging
 import redis.asyncio as redis
 
 log = logging.getLogger("gateway.background")
-MAX_WAITING = 10_000         # traces kept in memory if Redis is slow. More are dropped and counted.
+MAX_WAITING = 10_000         # traces kept in memory while Redis is away. More are dropped and counted.
+RETRY_SECONDS = 1
 BATCH = 200
 MAX_STREAM_LENGTH = 200_000  # old records are trimmed so Redis cannot fill up
 
@@ -44,23 +45,26 @@ class Background:
             batch = [await self.queue.get()]
             while len(batch) < BATCH and not self.queue.empty():
                 batch.append(self.queue.get_nowait())
-            await self._send(batch)
+            while not await self._send(batch):  # new records wait in the queue meanwhile
+                await asyncio.sleep(RETRY_SECONDS)
 
-    async def _send(self, batch: list[tuple[str, str]]) -> None:
+    async def _send(self, batch: list[tuple[str, str]]) -> bool:
+        """Sending twice is safe: the workers ignore a record they already saved."""
         try:
             async with self.redis.pipeline(transaction=False) as pipe:
                 for stream, data in batch:
                     pipe.xadd(stream, {"data": data}, maxlen=MAX_STREAM_LENGTH, approximate=True)
                 await pipe.execute()
+            return True
         except redis.RedisError:
-            self.dropped += len(batch)
-            log.error("Redis unavailable, dropped %s records", len(batch))
-            await asyncio.sleep(1)
+            log.error("Redis unavailable, %s records are waiting", len(batch) + self.queue.qsize())
+            return False
 
     async def close(self) -> None:
         """Send what is left before shutting down."""
-        while not self.queue.empty():
-            await self._send([self.queue.get_nowait()])
+        left = [self.queue.get_nowait() for _ in range(self.queue.qsize())]
+        if left:
+            await self._send(left)
         if self.tasks:
             await asyncio.wait(self.tasks, timeout=5)
         self.sender.cancel()

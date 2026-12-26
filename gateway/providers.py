@@ -1,11 +1,14 @@
-"""Talks to LLM providers. Each one offers an OpenAI-style API, but with small differences we smooth over here."""
+"""Talks to LLM providers. Each one offers an OpenAI-style API, but with small differences we smooth over here.
+
+We use aiohttp here because it needs far less processor time per streamed word than httpx.
+"""
 import json
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 
-import httpx
+import aiohttp
 
 from gateway.errors import ProviderError
 from shared import settings
@@ -15,6 +18,8 @@ THINKING_HEADROOM = 512       # extra tokens so a "thinking" model still has roo
 CHARS_PER_TOKEN = 4           # rough estimate, used only when a provider sends no token count
 FULL_REPLY_SECONDS = 30
 NEXT_CHUNK_SECONDS = 20
+CONNECT_SECONDS = 3
+LONGEST_LINE_BYTES = 1024 * 1024  # one streamed line can hold a whole tool call
 ERROR_TEXT_LIMIT = 300
 PASS_THROUGH = ("temperature", "top_p", "stop", "tools", "tool_choice", "seed", "presence_penalty",
                 "frequency_penalty", "parallel_tool_calls", "response_format")
@@ -57,25 +62,26 @@ def available_providers() -> dict[str, Provider]:
 class ProviderClient:
     def __init__(self) -> None:
         self.providers = available_providers()
-        limits = httpx.Limits(max_connections=500, max_keepalive_connections=100)
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(FULL_REPLY_SECONDS, connect=3), limits=limits)
+        self.http = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=500), read_bufsize=LONGEST_LINE_BYTES)
 
     async def close(self) -> None:
-        await self.http.aclose()
+        await self.http.close()
 
     async def complete(self, model: dict, body: dict) -> dict:
         """One full reply, in OpenAI's shape."""
         provider = self.providers[model["provider"]]
+        timeout = aiohttp.ClientTimeout(total=FULL_REPLY_SECONDS, sock_connect=CONNECT_SECONDS)
         try:
-            response = await self.http.post(f"{provider.base_url}/chat/completions",
-                                            headers=self._headers(provider), json=build_payload(provider, model, body))
-        except httpx.TimeoutException as error:
+            async with self.http.post(f"{provider.base_url}/chat/completions", timeout=timeout,
+                                      headers=self._headers(provider), json=build_payload(provider, model, body)) as response:
+                text = await response.text(errors="replace")
+        except TimeoutError as error:
             raise ProviderError(504, "timed out", timed_out=True) from error
-        except httpx.HTTPError as error:
+        except aiohttp.ClientError as error:
             raise ProviderError(502, f"connection failed: {type(error).__name__}") from error
-        self._raise_for_status(response.status_code, response.text, response.headers)
+        self._raise_for_status(response.status, text, response.headers)
         try:
-            return clean_reply(response.json(), model, body)
+            return clean_reply(json.loads(text), model, body)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ProviderError(502, "reply was not in the expected format") from error
 
@@ -83,19 +89,18 @@ class ProviderClient:
         """Yield OpenAI-style chunks as they arrive."""
         provider = self.providers[model["provider"]]
         payload = build_payload(provider, model, body) | {"stream": True, "stream_options": {"include_usage": True}}
-        timeout = httpx.Timeout(NEXT_CHUNK_SECONDS, connect=3)
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=CONNECT_SECONDS, sock_read=NEXT_CHUNK_SECONDS)
         finished = False
         try:
-            async with self.http.stream("POST", f"{provider.base_url}/chat/completions", timeout=timeout,
-                                        headers=self._headers(provider), json=payload) as response:
-                if response.status_code != 200:
-                    text = (await response.aread()).decode(errors="replace")
-                    self._raise_for_status(response.status_code, text, response.headers)
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
+            async with self.http.post(f"{provider.base_url}/chat/completions", timeout=timeout,
+                                      headers=self._headers(provider), json=payload) as response:
+                if response.status != 200:
+                    self._raise_for_status(response.status, await response.text(errors="replace"), response.headers)
+                async for line in response.content:
+                    if not line.startswith(b"data:"):
                         continue  # blank lines and comments
                     data = line[5:].strip()
-                    if data == "[DONE]":
+                    if data == b"[DONE]":
                         finished = True
                         continue  # read to the very end, so the connection can be used again
                     chunk = json.loads(data)
@@ -103,9 +108,9 @@ class ProviderClient:
                         raise ProviderError(502, f"failed mid-stream: {str(chunk['error'])[:ERROR_TEXT_LIMIT]}")
                     finished = finished or any(c.get("finish_reason") for c in chunk.get("choices") or [])
                     yield chunk
-        except httpx.TimeoutException as error:
+        except TimeoutError as error:
             raise ProviderError(504, "timed out", timed_out=True) from error
-        except (httpx.HTTPError, ValueError) as error:
+        except (aiohttp.ClientError, ValueError) as error:
             raise ProviderError(502, f"stream broke: {type(error).__name__}") from error
         if not finished:
             raise ProviderError(502, "stream ended early")
@@ -115,7 +120,7 @@ class ProviderClient:
         return {"Authorization": f"Bearer {provider.api_key}"}
 
     @staticmethod
-    def _raise_for_status(status: int, text: str, headers: httpx.Headers) -> None:
+    def _raise_for_status(status: int, text: str, headers: Mapping[str, str]) -> None:
         if status == 200:
             return
         try:

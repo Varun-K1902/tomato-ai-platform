@@ -19,10 +19,7 @@ from gateway.embeddings import Embedder
 
 log = logging.getLogger("gateway.cache")
 CANDIDATES = 3
-# The cache is a saving, not a promise, so a busy gateway gives up on a slow lookup and calls the model.
-QUIET_SECONDS = 1.0
-BUSY_SECONDS = 0.035
-BUSY_AT = 2                 # this many lookups already running means busy
+LOOKUP_SECONDS = 1.0        # the cache is a saving, not a promise, so a slow lookup becomes a miss
 MAX_QUESTION_CHARS = 1000   # the embedding model reads only the start of a long text, so long ones are unsafe
 SETTINGS_IN_SCOPE = ("temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed", "response_format",
                      "presence_penalty", "frequency_penalty")
@@ -101,7 +98,6 @@ class SemanticCache:
         self.postgres = postgres
         self.redis = redis_client
         self.embedder = embedder
-        self.lookups_running = 0
 
     async def find(self, team: dict, scope: str, question: str,
                    same_answer: Callable[[str, str], Awaitable[bool]]) -> CacheHit | None:
@@ -124,14 +120,9 @@ class SemanticCache:
 
     async def _candidates(self, team: dict, scope: str, question: str) -> list[asyncpg.Record]:
         """The closest earlier questions. Raises TimeoutError when it takes too long, which counts as a miss."""
-        limit = BUSY_SECONDS if self.lookups_running >= BUSY_AT else QUIET_SECONDS
-        self.lookups_running += 1
-        try:
-            async with asyncio.timeout(limit):
-                vector = (await self.embedder.embed([question]))[0]
-                return await self._nearest(team, scope, vector)
-        finally:
-            self.lookups_running -= 1
+        async with asyncio.timeout(LOOKUP_SECONDS):
+            vector = (await self.embedder.embed_in_time([question]))[0]
+            return await self._nearest(team, scope, vector)
 
     async def _nearest(self, team: dict, scope: str, vector: list[float]) -> list[asyncpg.Record]:
         # Filtering by team and scope first leaves few rows, so comparing all of them is fast and exact.
@@ -148,14 +139,14 @@ class SemanticCache:
         seconds = team["cache_ttl_seconds"]
         try:
             await self.redis.set(self._exact_key(team["team_id"], scope, question), json.dumps(response), ex=seconds)
-            vector = await self.embedder.embed_for_saving(question)
-            if vector is None:
-                return
+            vector = (await self.embedder.embed([question]))[0]
             await self.postgres.execute(
                 """INSERT INTO cache_entries (team_id, scope_hash, question, embedding, response, expires_at)
                    VALUES ($1, $2, $3, $4::text::vector, $5, now() + make_interval(secs => $6))""",
                 team["team_id"], scope, question, str(vector), response, float(seconds))
-        except (redis.RedisError, asyncpg.PostgresError, OSError, TimeoutError) as error:
+        except TimeoutError:
+            log.debug("Busy, so only the exact words were saved")
+        except (redis.RedisError, asyncpg.PostgresError, OSError) as error:
             log.warning("Cache save skipped: %s", type(error).__name__)
 
     @staticmethod

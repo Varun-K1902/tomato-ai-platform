@@ -13,6 +13,7 @@ from gateway.embeddings import Embedder
 from gateway.errors import GatewayError, error_response
 from gateway.guardrails import TopicPolicy
 from gateway.limits import Limits
+from gateway.load import CountOpenRequests, Load
 from gateway.pipeline import ChatPipeline
 from gateway.providers import ProviderClient
 from gateway.router import Router
@@ -20,13 +21,15 @@ from shared.money import nano_to_rupees
 from shared.stores import connect_postgres, connect_redis
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+load = Load()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     postgres, redis_client = await connect_postgres(min_size=10), connect_redis()  # callers never wait for a new one
-    client, embedder, background = ProviderClient(), Embedder(), Background(redis_client)
+    client, embedder, background = ProviderClient(), Embedder(load), Background(redis_client)
     app.state.config = ConfigStore(postgres, redis_client)
     app.state.client = client
     app.state.background = background
@@ -42,6 +45,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+app.add_middleware(CountOpenRequests, load=load)
 
 
 @app.exception_handler(GatewayError)

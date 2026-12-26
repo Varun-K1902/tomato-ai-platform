@@ -5,6 +5,7 @@ Special words in the last message change its behaviour, so tests can trigger eve
 import asyncio
 import json
 import os
+import random
 import re
 
 from fastapi import FastAPI, Request
@@ -13,7 +14,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 app = FastAPI()
 DELAY = float(os.getenv("MOCK_DELAY_SECONDS", "0.05"))
 WORDS = int(os.getenv("MOCK_WORDS", "20"))
-REAL_FIRST_WORD, REAL_NEXT_WORD = 0.4, 0.03   # seconds, similar to a real fast model
+# Seconds, similar to a real fast model. The first word varies, or 50 streams would soon march in step.
+REAL_FIRST_WORD, REAL_NEXT_WORD = (0.3, 0.5), 0.03
 calls: list[dict] = []
 
 
@@ -78,7 +80,7 @@ async def chat(provider: str, request: Request):
         return {"id": "x", "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage}
 
     realistic = "REALISTIC" in last
-    first_wait, next_wait = (REAL_FIRST_WORD, REAL_NEXT_WORD) if realistic else (DELAY, DELAY / 10)
+    first_wait, next_wait = (random.uniform(*REAL_FIRST_WORD), REAL_NEXT_WORD) if realistic else (DELAY, DELAY / 10)
 
     async def events():
         await asyncio.sleep(first_wait)

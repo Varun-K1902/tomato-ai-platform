@@ -35,7 +35,10 @@ class TopicPolicy:
         pieces = split_text(messages[-1]) if messages else []
         if not pieces:
             return None
-        suspects = await self._related_topics(topics, pieces)
+        try:
+            suspects = await self._related_topics(topics, pieces)
+        except TimeoutError:
+            suspects = topics  # no time to compare meanings, so the model checks every topic
         for topic in suspects:
             if await is_about(messages[-1], topic):
                 return topic
@@ -44,8 +47,8 @@ class TopicPolicy:
     async def _related_topics(self, topics: list[str], pieces: list[str]) -> list[str]:
         new = [topic for topic in topics if topic not in self.topic_vectors]
         if new:
-            self.topic_vectors |= dict(zip(new, await self.embedder.embed(new)))
-        scores = np.array(await self.embedder.embed(pieces)) @ np.array([self.topic_vectors[t] for t in topics]).T
+            self.topic_vectors |= dict(zip(new, await self.embedder.embed_in_time(new)))
+        scores = np.array(await self.embedder.embed_in_time(pieces)) @ np.array([self.topic_vectors[t] for t in topics]).T
         best = scores.max(axis=0)
         return [topic for score, topic in sorted(zip(best, topics), reverse=True) if score >= MAYBE_RELATED]
 
