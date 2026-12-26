@@ -25,13 +25,14 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    postgres, redis_client = await connect_postgres(), connect_redis()
+    postgres, redis_client = await connect_postgres(min_size=10), connect_redis()  # callers never wait for a new one
     client, embedder, background = ProviderClient(), Embedder(), Background(redis_client)
     app.state.config = ConfigStore(postgres, redis_client)
     app.state.client = client
     app.state.background = background
+    router = Router(client, CircuitBreaker(redis_client), redis_client, background)
     app.state.pipeline = ChatPipeline(
-        app.state.config, Limits(redis_client, postgres), Router(client, CircuitBreaker(redis_client), redis_client),
+        app.state.config, Limits(redis_client, postgres), router,
         SemanticCache(postgres, redis_client, embedder), TopicPolicy(embedder), background)
     yield
     await background.close()

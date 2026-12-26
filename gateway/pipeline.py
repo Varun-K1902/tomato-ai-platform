@@ -68,8 +68,7 @@ class ChatPipeline:
         record = self._start_record(request, team)
         ticket = None
         try:
-            await self.limits.check_rate(team["key_id"], team["rpm"], record.trace_id)  # 2
-            spent = await self.limits.check_budget(team)                               # 3
+            spent = await self.limits.check(team, record.trace_id)                     # 2 and 3
             body = await self._read_body(request, record)                              # 4 and 5
             await self._check_topics(team, body, record)                               # 6
             plan = await self._make_plan(request, team, body, record, spent)
@@ -156,7 +155,8 @@ class ChatPipeline:
         wants_cache = (team["cache_enabled"] and request.headers.get("x-tomato-cache", "").lower() != "off"
                        and not record.chaos and not record.ab_variant and is_cacheable(body, bool(record.pii_found))
                        and not almost_out_of_budget(team, spent, estimate_cost(candidates[0], body)))
-        scope = scope_hash(body, named or record.policy) if wants_cache else None
+        prompt = (record.prompt_name, record.prompt_version)
+        scope = scope_hash(body, named or record.policy, prompt) if wants_cache else None
         return Plan(body, candidates, route, schema, scope)
 
     async def _look_in_cache(self, team: dict, plan: Plan, record: RequestRecord) -> dict | None:

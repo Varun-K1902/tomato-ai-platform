@@ -12,9 +12,10 @@ async def _use_json(connection: asyncpg.Connection) -> None:
     await connection.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
 
 
-async def connect_postgres(max_size: int = 10) -> asyncpg.Pool:
+async def connect_postgres(max_size: int = 10, min_size: int = 1) -> asyncpg.Pool:
+    """min_size connections are opened at the start and stay open. The rest open when needed, which takes a moment."""
     return await asyncpg.create_pool(
-        settings.DATABASE_URL, min_size=1, max_size=max_size, init=_use_json, command_timeout=10
+        settings.DATABASE_URL, min_size=min_size, max_size=max_size, init=_use_json, command_timeout=10
     )
 
 

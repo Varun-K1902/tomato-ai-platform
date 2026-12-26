@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import redis.asyncio as redis
 
+from gateway.background import Background
 from gateway.breaker import CircuitBreaker
 from gateway.errors import GatewayError, ProviderError
 from gateway.providers import ProviderClient, wanted_tokens
@@ -26,8 +27,10 @@ ESTIMATED_CHARS_PER_TOKEN = 3
 
 
 class Router:
-    def __init__(self, client: ProviderClient, breaker: CircuitBreaker, redis_client: redis.Redis):
+    def __init__(self, client: ProviderClient, breaker: CircuitBreaker, redis_client: redis.Redis,
+                 background: Background):
         self.client = client
+        self.background = background
         self.breaker = breaker
         self.redis = redis_client
 
@@ -135,8 +138,9 @@ class Router:
                         continue
                     failed.add(provider)
                     break
-                await self.breaker.record(breaker_key, success=True)
-                await self._remember_latency(model["name"], elapsed, stream)
+                # The caller does not have to wait while we write these notes down.
+                self.background.run(self.breaker.record(breaker_key, success=True))
+                self.background.run(self._remember_latency(model["name"], elapsed, stream))
                 if purpose == "answer":
                     record.provider, record.model = provider, model["name"]
                     record.fallback = record.fallback or bool(failed)
@@ -148,7 +152,7 @@ class Router:
         try:
             if chaos:
                 raise ProviderError(503, "failure requested by the X-Tomato-Chaos header")
-            await self._count_request(model["provider"])
+            self.background.run(self._count_request(model["provider"]))
             return await action(model), (time.perf_counter() - started) * 1000
         except ProviderError as error:
             outcome = f"{error.status} {error.message[:120]}"

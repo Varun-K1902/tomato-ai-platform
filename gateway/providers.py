@@ -96,7 +96,7 @@ class ProviderClient:
                     data = line[5:].strip()
                     if data == "[DONE]":
                         finished = True
-                        break
+                        continue  # read to the very end, so the connection can be used again
                     chunk = json.loads(data)
                     if chunk.get("error"):
                         raise ProviderError(502, f"failed mid-stream: {str(chunk['error'])[:ERROR_TEXT_LIMIT]}")

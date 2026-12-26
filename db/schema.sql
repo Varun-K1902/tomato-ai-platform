@@ -174,6 +174,8 @@ CREATE TABLE IF NOT EXISTS cache_entries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL
 );
+-- Keep each embedding inside its row. Postgres would otherwise store it apart, and every comparison would need extra reads.
+ALTER TABLE cache_entries ALTER COLUMN embedding SET STORAGE PLAIN;
 CREATE INDEX IF NOT EXISTS cache_scope ON cache_entries (team_id, scope_hash);
 CREATE INDEX IF NOT EXISTS cache_expiry ON cache_entries (expires_at);
 

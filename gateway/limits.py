@@ -77,16 +77,32 @@ class Limits:
         self.reserve_script = redis_client.register_script(RESERVE_SCRIPT)
         self.local_requests: dict[int, deque] = defaultdict(deque)
 
-    async def check_rate(self, key_id: int, rpm: int, request_id: str) -> None:
+    async def check(self, team: dict, request_id: str) -> Spend:
+        """Refuse a key over its request limit or a team with no budget left. Returns this month's spend.
+
+        Everything is read in one trip to Redis, because every trip adds to every request's waiting time.
+        """
+        key_id, rpm = team["key_id"], team["rpm"]
         try:
-            allowed, wait_ms = await self.rate_limit(keys=[f"rpm:{key_id}"], args=[rpm, request_id])
+            async with self.redis.pipeline(transaction=False) as pipe:
+                await self.rate_limit(keys=[f"rpm:{key_id}"], args=[rpm, request_id], client=pipe)
+                pipe.hmget(self._month_key(team["team_id"]), "cost", "tokens")
+                pipe.get(self._platform_key())
+                (allowed, wait_ms), (cost, tokens), platform_today = await pipe.execute()
         except redis.RedisError:
             log.error("Redis unavailable, using a limit inside this process only")
             allowed, wait_ms = self._check_rate_locally(key_id, rpm)
+            cost, tokens, platform_today = 0, 0, 0
         if not allowed:
             wait = max(1, -(-int(float(wait_ms)) // 1000))
             raise GatewayError(429, "rate_limit_exceeded",
                                f"This key is limited to {rpm} requests per minute. Try again in {wait} seconds.", wait)
+        if int(platform_today or 0) >= rupees_to_nano(settings.PLATFORM_DAILY_CAP_INR):
+            raise GatewayError(429, "platform_cap_reached", "The platform's daily spending cap is reached.", 3600)
+        spend = await self._restore_month(team["team_id"]) if cost is None else Spend(int(cost), int(tokens or 0))
+        if self._is_exhausted(team, spend):
+            raise self._budget_error(team)
+        return spend
 
     def _check_rate_locally(self, key_id: int, rpm: int) -> tuple[bool, float]:
         times, now = self.local_requests[key_id], time.monotonic()
@@ -98,37 +114,26 @@ class Limits:
         return True, 0
 
     async def spend_this_month(self, team_id: int) -> Spend:
+        cost, tokens = await self.redis.hmget(self._month_key(team_id), "cost", "tokens")
+        return await self._restore_month(team_id) if cost is None else Spend(int(cost), int(tokens or 0))
+
+    async def _restore_month(self, team_id: int) -> Spend:
+        """Used for a team's first request each month, and if Redis ever loses its data."""
         key = self._month_key(team_id)
-        cost, tokens = await self.redis.hmget(key, "cost", "tokens")
-        if cost is None:  # Redis lost its data, or this is the team's first request this month
-            return await self._restore_month(team_id, key)
-        return Spend(int(cost), int(tokens or 0))
-
-    async def _restore_month(self, team_id: int, key: str) -> Spend:
-        row = await self.postgres.fetchrow(
-            """SELECT COALESCE(SUM(cost_nano), 0)::bigint AS cost, COALESCE(SUM(tokens), 0)::bigint AS tokens
-               FROM usage_daily WHERE team_id = $1 AND day >= date_trunc('month', $2::date)""",
-            team_id, india_today())
-        async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.hsetnx(key, "cost", row["cost"])
-            pipe.hsetnx(key, "tokens", row["tokens"])
-            pipe.expire(key, MONTH_KEY_SECONDS)
-            await pipe.execute()
-        return Spend(row["cost"], row["tokens"])
-
-    async def check_budget(self, team: dict) -> Spend:
-        """Refuse a team with nothing left. Returns what it has spent this month."""
         try:
-            spend = await self.spend_this_month(team["team_id"])
-            platform_today = int(await self.redis.get(self._platform_key()) or 0)
+            row = await self.postgres.fetchrow(
+                """SELECT COALESCE(SUM(cost_nano), 0)::bigint AS cost, COALESCE(SUM(tokens), 0)::bigint AS tokens
+                   FROM usage_daily WHERE team_id = $1 AND day >= date_trunc('month', $2::date)""",
+                team_id, india_today())
+            async with self.redis.pipeline(transaction=True) as pipe:
+                pipe.hsetnx(key, "cost", row["cost"])
+                pipe.hsetnx(key, "tokens", row["tokens"])
+                pipe.expire(key, MONTH_KEY_SECONDS)
+                await pipe.execute()
         except (redis.RedisError, asyncpg.PostgresError, OSError):
             log.error("Budget counters unavailable, allowing the request")
             return Spend(0, 0)
-        if platform_today >= rupees_to_nano(settings.PLATFORM_DAILY_CAP_INR):
-            raise GatewayError(429, "platform_cap_reached", "The platform's daily spending cap is reached.", 3600)
-        if self._is_exhausted(team, spend):
-            raise self._budget_error(team)
-        return spend
+        return Spend(row["cost"], row["tokens"])
 
     @staticmethod
     def _is_exhausted(team: dict, spend: Spend) -> bool:

@@ -4,6 +4,7 @@ Similarity alone is not safe. "I am allergic to nuts" and "I am not allergic to 
 So similarity only finds a candidate, and the checks in compare_questions() decide whether to serve it.
 A miss costs a few paise. A wrong answer costs trust. So every doubt is a miss.
 """
+import asyncio
 import hashlib
 import json
 import logging
@@ -18,12 +19,19 @@ from gateway.embeddings import Embedder
 
 log = logging.getLogger("gateway.cache")
 CANDIDATES = 3
+# The cache is a saving, not a promise, so a busy gateway gives up on a slow lookup and calls the model.
+QUIET_SECONDS = 1.0
+BUSY_SECONDS = 0.035
+BUSY_AT = 2                 # this many lookups already running means busy
 MAX_QUESTION_CHARS = 1000   # the embedding model reads only the start of a long text, so long ones are unsafe
 SETTINGS_IN_SCOPE = ("temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "seed", "response_format",
                      "presence_penalty", "frequency_penalty")
 
 NEGATIONS = set("not no never without non cannot cant dont doesnt didnt isnt arent wasnt wont shouldnt couldnt "
                 "wouldnt neither nor except नहीं मत ना न बिना nahi nahin mat bina".split())
+NUMBER_WORDS = set("zero one two three four five six seven eight nine ten eleven twelve twenty thirty forty fifty hundred "
+                   "thousand lakh crore first second third fourth fifth last half double twice once एक दो तीन चार पांच "
+                   "छह सात आठ नौ दस पहला दूसरा तीसरा".split())
 # Words that only shape the question and do not change its answer
 FILLER = set("a an the is are was were be do does did can could would should will may i me my we our you your it its of "
              "to in on at for from by with and or if that this there what which who whom how when where why tell explain "
@@ -51,9 +59,10 @@ def is_cacheable(body: dict, has_pii: bool) -> bool:
     return 0 < len(question) <= MAX_QUESTION_CHARS and not TIME_SENSITIVE.search(question)
 
 
-def scope_hash(body: dict, route: str) -> str:
+def scope_hash(body: dict, route: str, prompt: tuple[str | None, int | None]) -> str:
     """Two requests may share an answer only if everything except the last question is identical."""
-    scope = {"route": route, "earlier": body["messages"][:-1],
+    # The prompt version is included, so promoting a new version never serves the old version's answers.
+    scope = {"route": route, "prompt": prompt, "earlier": body["messages"][:-1],
              "settings": {key: body.get(key) for key in SETTINGS_IN_SCOPE}}
     return hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -68,13 +77,17 @@ def _root(word: str) -> str:
     return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
 
 
+def _numbers(words: list[str]) -> list[str]:
+    return sorted(word for word in words if word in NUMBER_WORDS or any(letter.isdigit() for letter in word))
+
+
 def compare_questions(first: str, second: str) -> str:
     """Return 'same', 'different' or 'unsure'."""
     a, b = words_of(first), words_of(second)
     if a == b:
         return "same"
-    if sorted(w for w in a if any(c.isdigit() for c in w)) != sorted(w for w in b if any(c.isdigit() for c in w)):
-        return "different"      # 5 days is not 50 days
+    if _numbers(a) != _numbers(b):
+        return "different"      # 5 days is not 50 days, and "first" is not "third"
     if len(NEGATIONS & set(a)) != len(NEGATIONS & set(b)):
         return "different"      # allergic is not "not allergic"
     if sorted(a) == sorted(b):
@@ -88,6 +101,7 @@ class SemanticCache:
         self.postgres = postgres
         self.redis = redis_client
         self.embedder = embedder
+        self.lookups_running = 0
 
     async def find(self, team: dict, scope: str, question: str,
                    same_answer: Callable[[str, str], Awaitable[bool]]) -> CacheHit | None:
@@ -96,34 +110,45 @@ class SemanticCache:
             exact = await self.redis.get(self._exact_key(team["team_id"], scope, question))
             if exact:
                 return CacheHit(json.loads(exact), "hit", 1.0)
-            vector = await self.embedder.embed_quickly(question)
-            if vector is None:
-                return None
-            for row in await self._nearest(team, scope, vector):
+            for row in await self._candidates(team, scope, question):
                 if row["similarity"] < team["cache_threshold"]:
                     return None
                 verdict = compare_questions(question, row["question"])
                 if verdict == "same" or (verdict == "unsure" and await same_answer(row["question"], question)):
                     return CacheHit(row["response"], "semantic_hit", round(row["similarity"], 4))
-        except (redis.RedisError, asyncpg.PostgresError, OSError, TimeoutError) as error:
+        except TimeoutError:
+            log.debug("Cache lookup took too long, treated as a miss")
+        except (redis.RedisError, asyncpg.PostgresError, OSError) as error:
             log.warning("Cache lookup skipped: %s", type(error).__name__)
         return None
+
+    async def _candidates(self, team: dict, scope: str, question: str) -> list[asyncpg.Record]:
+        """The closest earlier questions. Raises TimeoutError when it takes too long, which counts as a miss."""
+        limit = BUSY_SECONDS if self.lookups_running >= BUSY_AT else QUIET_SECONDS
+        self.lookups_running += 1
+        try:
+            async with asyncio.timeout(limit):
+                vector = (await self.embedder.embed([question]))[0]
+                return await self._nearest(team, scope, vector)
+        finally:
+            self.lookups_running -= 1
 
     async def _nearest(self, team: dict, scope: str, vector: list[float]) -> list[asyncpg.Record]:
         # Filtering by team and scope first leaves few rows, so comparing all of them is fast and exact.
         return await self.postgres.fetch(
-            """SELECT question, response, 1 - (embedding <=> $1::text::vector) AS similarity FROM cache_entries
-               WHERE team_id = $2 AND scope_hash = $3 AND expires_at > now()
-               ORDER BY embedding <=> $1::text::vector LIMIT $4""",
+            """SELECT question, response, 1 - distance AS similarity FROM (
+                   SELECT question, response, embedding <=> $1::text::vector AS distance FROM cache_entries
+                   WHERE team_id = $2 AND scope_hash = $3 AND expires_at > now()) AS entries
+               ORDER BY distance LIMIT $4""",
             str(vector), team["team_id"], scope, CANDIDATES)
 
     async def save(self, team: dict, scope: str, question: str, response: dict) -> None:
         seconds = team["cache_ttl_seconds"]
         try:
             await self.redis.set(self._exact_key(team["team_id"], scope, question), json.dumps(response), ex=seconds)
-            if self.embedder.is_overloaded():
+            vector = await self.embedder.embed_for_saving(question)
+            if vector is None:
                 return
-            vector = (await self.embedder.embed([question]))[0]
             await self.postgres.execute(
                 """INSERT INTO cache_entries (team_id, scope_hash, question, embedding, response, expires_at)
                    VALUES ($1, $2, $3, $4::text::vector, $5, now() + make_interval(secs => $6))""",
