@@ -1,0 +1,94 @@
+"""Checks a request and fills in a registered prompt."""
+import re
+
+from gateway.config_store import ConfigStore
+from gateway.errors import GatewayError
+from gateway.record import RequestRecord
+from shared.pii import Redactor
+
+ROLES = {"system", "developer", "user", "assistant", "tool"}
+VARIABLE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+
+
+def bad_request(message: str) -> GatewayError:
+    return GatewayError(400, "invalid_request", message)
+
+
+def validate(body: dict) -> None:
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise bad_request("'messages' must be a list with at least one message.")
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in ROLES:
+            raise bad_request(f"Every message needs a 'role', one of: {', '.join(sorted(ROLES))}.")
+        if not isinstance(message.get("content"), (str, list, type(None))):
+            raise bad_request("'content' must be text or a list of parts.")
+        if isinstance(message.get("content"), list) and not all(isinstance(p, dict) for p in message["content"]):
+            raise bad_request("Every part of 'content' must be an object.")
+    if body.get("n") not in (None, 1):
+        raise bad_request("Only n=1 is supported.")
+    for name in ("max_tokens", "max_completion_tokens"):
+        value = body.get(name)
+        if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
+            raise bad_request(f"'{name}' must be a whole number above 0.")
+    for name in ("response_format", "stream_options"):
+        if not isinstance(body.get(name), (dict, type(None))):
+            raise bad_request(f"'{name}' must be an object.")
+
+
+async def fill_in_prompt(body: dict, config: ConfigStore, record: RequestRecord) -> dict:
+    """Replace {"prompt": {"name", "variables", "version"}} with the text of a registered prompt."""
+    wanted = body.get("prompt")
+    if not wanted:
+        return body
+    if not isinstance(wanted, dict) or not isinstance(wanted.get("name"), str):
+        raise bad_request("'prompt' must look like {\"name\": \"...\", \"variables\": {...}}.")
+    if not isinstance(wanted.get("version"), (int, type(None))):
+        raise bad_request("'prompt.version' must be a whole number.")
+    prompt = await config.prompt(wanted["name"], wanted.get("version"))
+    if not prompt:
+        raise GatewayError(404, "prompt_not_found", f"No live version of prompt '{wanted['name']}' was found.")
+    text = render(prompt["template"], wanted.get("variables") or {})
+    record.prompt_name, record.prompt_version = wanted["name"], prompt["version"]
+    if body.get("messages"):
+        messages = [{"role": "system", "content": text}, *body["messages"]]
+    else:
+        messages = [{"role": "user", "content": text}]
+    return body | {"messages": messages}
+
+
+def render(template: str, variables: dict) -> str:
+    missing = sorted(set(VARIABLE.findall(template)) - set(variables))
+    if missing:
+        raise bad_request(f"The prompt needs these variables: {', '.join(missing)}.")
+    return VARIABLE.sub(lambda match: str(variables[match.group(1)]), template)
+
+
+def redact_messages(messages: list[dict], redactor: Redactor) -> list[dict]:
+    """Hide personal data in message text, tool results and tool arguments."""
+    clean = []
+    for message in messages:
+        message = dict(message)
+        message["content"] = redactor.redact_all(message.get("content"))
+        if message.get("tool_calls"):
+            message["tool_calls"] = [_redact_tool_call(call, redactor) for call in message["tool_calls"]]
+        clean.append(message)
+    return clean
+
+
+def _redact_tool_call(call: dict, redactor: Redactor) -> dict:
+    function = call.get("function") or {}
+    return call | {"function": function | {"arguments": redactor.redact_all(function.get("arguments"))}}
+
+
+def user_texts(messages: list[dict]) -> list[str]:
+    """The text of every user message, oldest first."""
+    texts = []
+    for message in messages:
+        if message["role"] != "user":
+            continue
+        content = message.get("content") or ""
+        if isinstance(content, list):
+            content = "\n".join(str(part.get("text", "")) for part in content)
+        texts.append(content)
+    return [text for text in texts if text.strip()]
