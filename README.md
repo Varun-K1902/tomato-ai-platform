@@ -1,5 +1,7 @@
 # Tomato AI Platform
 
+**Live:** https://tomato-gateway-ai.duckdns.org (refund agent: [/agent](https://tomato-gateway-ai.duckdns.org/agent))
+
 One OpenAI-compatible address for all of Tomato's teams. It chooses the model, survives a provider outage, enforces budgets in
 rupees, hides personal data, reuses safe answers, and records every request. A refund agent runs on it as proof.
 
@@ -37,6 +39,7 @@ These are public on purpose. A reviewer can use every page, but cannot change th
 ## Try it
 
 ```bash
+URL=https://tomato-gateway-ai.duckdns.org
 KEY=$(curl -s -X POST $URL/api/eval/team -H "Content-Type: application/json" \
       -d '{"rpm": 60, "budget_inr": 5, "blocked_topics": ["cricket betting"]}' | cut -d'"' -f4)
 
@@ -70,7 +73,7 @@ Any OpenAI SDK works: set `base_url` to `<address>/v1`.
 ## Feature status
 
 All of these are built. 148 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
-providers (Cloudflare, Gemini and Groq, 27 December 2026).
+providers on the live link (Cloudflare, Gemini and Groq, 27 December 2026).
 
 | | Feature | Where to see it |
 |---|---|---|
@@ -89,17 +92,17 @@ providers (Cloudflare, Gemini and Groq, 27 December 2026).
 
 ## A real prompt comparison
 
-The `refund-classifier` prompt on the 20 messages of `refund-intents`, with real models:
+The `refund-classifier` prompt on the 20 messages of `refund-intents`, with real models. This is run 1 on the live Evals page:
 
 | Prompt | Model | Correct | p50 | Cost of 20 answers |
 |---|---|---|---|---|
-| v1 | gemma-4-26b | 95% | 426 ms | ₹0.011 |
-| v1 | gpt-oss-20b | 85% | 489 ms | ₹0.064 |
-| v2 | gemma-4-26b | 100% | 416 ms | ₹0.029 |
-| v2 | gpt-oss-20b | 100% | 464 ms | ₹0.099 |
+| v1 | gemma-4-26b | 95% | 422 ms | ₹0.011 |
+| v1 | gpt-oss-20b | 85% | 460 ms | ₹0.060 |
+| v2 | gemma-4-26b | 100% | 466 ms | ₹0.029 |
+| v2 | gpt-oss-20b | 95% | 510 ms | ₹0.097 |
 
 v2 explains each label. It is more accurate and costs more, because the prompt is longer. 20 messages are enough to see a
-difference this clear, and too few to say that v2 is always right.
+trend, and too few to be sure of its size: an earlier run gave v2 100% on both models.
 
 ## Load test
 
