@@ -1,0 +1,19 @@
+# One public address. The path decides which service answers.
+{$SITE_ADDRESS} {
+	header X-Content-Type-Options nosniff
+	header X-Frame-Options DENY
+	header Referrer-Policy same-origin
+
+	@gateway path /v1/* /healthz
+	handle @gateway {
+		reverse_proxy gateway:8000 {
+			flush_interval -1    # send every streamed word at once
+		}
+	}
+	handle /agent* {
+		reverse_proxy agent:8002
+	}
+	handle {
+		reverse_proxy control:8001
+	}
+}

@@ -1,0 +1,117 @@
+# Start everything: docker compose up -d --build
+x-app: &app
+  image: tomato-platform
+  build: .
+  environment: &app-env     # what every service gets. Provider keys are given only to the gateway.
+    DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD}@postgres:5432/tomato
+    REDIS_URL: redis://redis:6379/0
+    USD_TO_INR: ${USD_TO_INR}
+  restart: unless-stopped
+  logging: &logs
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}   # logs can never fill the disk
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    ports: ["80:80", "443:443"]
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    restart: unless-stopped
+    logging: *logs
+
+  setup:              # creates tables and starting data, then stops
+    <<: *app
+    command: python -m db.setup
+    environment:
+      <<: *app-env
+      AGENT_TEAM_KEY: ${AGENT_TEAM_KEY}
+      EVAL_TEAM_KEY: ${EVAL_TEAM_KEY}
+      SESSION_SECRET: ${SESSION_SECRET}
+    restart: on-failure
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  gateway:            # the hot path
+    <<: *app
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --no-access-log
+    environment:
+      <<: *app-env
+      PLATFORM_DAILY_CAP_INR: ${PLATFORM_DAILY_CAP_INR}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      SARVAM_API_KEY: ${SARVAM_API_KEY}
+      GROQ_API_KEY: ${GROQ_API_KEY}
+    depends_on: &after-setup
+      setup: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/healthz')"]
+      interval: 10s
+      start_period: 60s
+
+  control:            # admin site, test hooks and MCP server
+    <<: *app
+    command: uvicorn control.main:app --host 0.0.0.0 --port 8001 --no-access-log --proxy-headers --forwarded-allow-ips='*'
+    environment:
+      <<: *app-env
+      EVAL_HOOKS_ENABLED: ${EVAL_HOOKS_ENABLED}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SESSION_SECRET: ${SESSION_SECRET}
+    depends_on: *after-setup
+
+  trace-worker:
+    <<: *app
+    command: python -m workers.trace_worker
+    depends_on: *after-setup
+
+  eval-worker:
+    <<: *app
+    command: python -m workers.eval_worker
+    environment:
+      <<: *app-env
+      EVAL_TEAM_KEY: ${EVAL_TEAM_KEY}
+      SESSION_SECRET: ${SESSION_SECRET}
+    depends_on:
+      gateway: {condition: service_healthy}
+
+  agent:              # the refund agent. It has a gateway key and no provider keys.
+    <<: *app
+    command: uvicorn agent.main:app --host 0.0.0.0 --port 8002 --no-access-log
+    environment:
+      <<: *app-env
+      AGENT_TEAM_KEY: ${AGENT_TEAM_KEY}
+    depends_on: *after-setup
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: tomato
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato"]
+      interval: 5s
+    restart: unless-stopped
+    logging: *logs
+
+  redis:
+    image: redis:7-alpine
+    # Save every change to disk within a second. Refuse new data instead of deleting budgets when memory is full.
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+    restart: unless-stopped
+    logging: *logs
+
+volumes:
+  caddy-data:
+  postgres-data:
+  redis-data:

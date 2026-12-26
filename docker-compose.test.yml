@@ -1,0 +1,62 @@
+# Test setup: separate project, fake providers, no real keys, nothing saved.
+# docker compose -p tomato-test -f docker-compose.test.yml up -d --build
+x-app: &app
+  image: tomato-platform
+  build: .
+  volumes: [".:/app:ro"]
+  environment: &env
+    DATABASE_URL: postgresql://tomato:test@postgres:5432/tomato
+    REDIS_URL: redis://redis:6379/0
+    MOCK_PROVIDERS: "true"
+    EVAL_HOOKS_ENABLED: "true"
+    ADMIN_PASSWORD: admin-test
+    SESSION_SECRET: test-secret
+    AGENT_TEAM_KEY: tmt_agent-test
+    EVAL_TEAM_KEY: tmt_eval-test
+
+services:
+  mock:
+    <<: *app
+    command: uvicorn scripts.mock_provider:app --host 0.0.0.0 --port 9000 --no-access-log
+  setup:
+    <<: *app
+    command: python -m db.setup
+    depends_on: {postgres: {condition: service_healthy}}
+  gateway:
+    <<: *app
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --no-access-log
+    ports: ["18000:8000"]
+    depends_on: &after
+      setup: {condition: service_completed_successfully}
+      redis: {condition: service_started}
+      mock: {condition: service_started}
+  control:
+    <<: *app
+    command: uvicorn control.main:app --host 0.0.0.0 --port 8001 --no-access-log
+    ports: ["18001:8001"]
+    depends_on: *after
+  trace-worker:
+    <<: *app
+    command: python -m workers.trace_worker
+    depends_on: *after
+  eval-worker:
+    <<: *app
+    command: python -m workers.eval_worker
+    depends_on: *after
+  agent:
+    <<: *app
+    command: uvicorn agent.main:app --host 0.0.0.0 --port 8002 --no-access-log
+    ports: ["18002:8002"]
+    depends_on: *after
+  caddy:
+    image: caddy:2-alpine
+    ports: ["18080:80"]
+    environment: {SITE_ADDRESS: ":80"}
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment: {POSTGRES_USER: tomato, POSTGRES_PASSWORD: test, POSTGRES_DB: tomato}
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U tomato"], interval: 2s}
+  redis:
+    image: redis:7-alpine
