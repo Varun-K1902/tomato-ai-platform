@@ -11,7 +11,7 @@ from shared import settings
 
 COOKIE = "tomato_session"
 SESSION_SECONDS = 12 * 3600
-TRIES_PER_MINUTE = 10
+WRONG_PASSWORDS_PER_MINUTE = 10
 
 
 def _sign(text: str) -> str:
@@ -40,9 +40,16 @@ def current_user(request: Request) -> str:
     return username
 
 
-async def limit_by_address(client: redis.Redis, name: str, address: str, per_window: int, seconds: int) -> None:
-    key = f"limit:{name}:{address}:{int(time.time() // seconds)}"
-    count = await client.incr(key)
+def _window_key(name: str, address: str, seconds: int) -> str:
+    return f"limit:{name}:{address}:{int(time.time() // seconds)}"
+
+
+async def count_for_address(client: redis.Redis, name: str, address: str, seconds: int) -> None:
+    key = _window_key(name, address, seconds)
+    await client.incr(key)
     await client.expire(key, seconds)
-    if count > per_window:
+
+
+async def limit_by_address(client: redis.Redis, name: str, address: str, allowed: int, seconds: int) -> None:
+    if int(await client.get(_window_key(name, address, seconds)) or 0) >= allowed:
         raise HTTPException(429, "Too many tries from this address. Please wait and try again.")

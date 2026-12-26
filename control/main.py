@@ -12,8 +12,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from control import mcp_tools, queries
-from control.auth import (COOKIE, SESSION_SECONDS, TRIES_PER_MINUTE, check_password, current_user, limit_by_address,
-                          make_cookie)
+from control.auth import (COOKIE, SESSION_SECONDS, WRONG_PASSWORDS_PER_MINUTE, check_password, count_for_address,
+                          current_user, limit_by_address, make_cookie)
 from control.changes import POLICIES, Changes
 from shared import settings
 from shared.clock import india_today
@@ -77,6 +77,7 @@ def require_hooks() -> None:
 @app.post("/api/eval/team", dependencies=[Depends(require_hooks)])
 async def create_eval_team(request: Request, body: HookTeam | None = None):
     await limit_by_address(app.state.redis, "hook", request.client.host, HOOK_TEAMS_PER_HOUR, 3600)
+    await count_for_address(app.state.redis, "hook", request.client.host, 3600)
     body = body or HookTeam()
     budget = HOOK_DEFAULT_BUDGET_INR if body.budget_inr is None else body.budget_inr
     topics = [topic.strip() for topic in body.blocked_topics or [] if topic.strip()]
@@ -120,8 +121,9 @@ class Login(BaseModel):
 
 @app.post("/admin/api/login")
 async def login(body: Login, request: Request, response: Response):
-    await limit_by_address(app.state.redis, "login", request.client.host, TRIES_PER_MINUTE, 60)
+    await limit_by_address(app.state.redis, "login", request.client.host, WRONG_PASSWORDS_PER_MINUTE, 60)
     if not check_password(body.username, body.password):
+        await count_for_address(app.state.redis, "login", request.client.host, 60)
         raise HTTPException(401, "Wrong name or password.")
     response.set_cookie(COOKIE, make_cookie(body.username), max_age=SESSION_SECONDS, httponly=True, samesite="strict",
                         secure=request.url.scheme == "https")

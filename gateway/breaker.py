@@ -1,6 +1,7 @@
 """Circuit breaker: stop calling a provider that keeps failing.
 
-closed    -> calls allowed. Opens after 5 failures in 30 seconds, if at least half of the calls failed.
+closed    -> calls allowed. Opens when, in 30 seconds, 5 calls failed and they are at least half of all calls,
+             or when 10 calls in a row failed. The second rule reacts fast when a busy provider suddenly dies.
 open      -> calls skipped for 20 seconds.
 half_open -> one test call allowed. Success closes the breaker. Failure opens it for twice as long.
 
@@ -15,6 +16,7 @@ log = logging.getLogger("gateway.breaker")
 WINDOW_MS = 30_000
 MIN_FAILURES = 5
 FAILURE_SHARE = 0.5
+FAILURES_IN_A_ROW = 10
 FIRST_WAIT_MS = 20_000
 LONGEST_WAIT_MS = 300_000
 PROBE_MS = 30_000   # if the process making the test call dies, another may try after this
@@ -48,9 +50,12 @@ if now - started > tonumber(ARGV[2]) then
   redis.call('HSET', KEYS[1], 'state', 'closed', 'started', now, 'ok', 0, 'failed', 0)
 end
 redis.call('HINCRBY', KEYS[1], success and 'ok' or 'failed', 1)
+if success then redis.call('HSET', KEYS[1], 'streak', 0) else redis.call('HINCRBY', KEYS[1], 'streak', 1) end
+local streak = tonumber(redis.call('HGET', KEYS[1], 'streak'))
 local ok = tonumber(redis.call('HGET', KEYS[1], 'ok'))
 local failed = tonumber(redis.call('HGET', KEYS[1], 'failed'))
-if failed >= tonumber(ARGV[3]) and failed / (ok + failed) >= tonumber(ARGV[4]) then
+local mostly_failing = failed >= tonumber(ARGV[3]) and failed / (ok + failed) >= tonumber(ARGV[4])
+if mostly_failing or streak >= tonumber(ARGV[7]) then
   redis.call('HSET', KEYS[1], 'state', 'open', 'wait', ARGV[5], 'until', now + tonumber(ARGV[5]))
   return 'open'
 end
@@ -76,7 +81,8 @@ class CircuitBreaker:
             return True  # without shared state, trying the provider is the safer choice
 
     async def record(self, key: str, success: bool) -> None:
-        args = [int(success), WINDOW_MS, MIN_FAILURES, FAILURE_SHARE, FIRST_WAIT_MS, LONGEST_WAIT_MS]
+        args = [int(success), WINDOW_MS, MIN_FAILURES, FAILURE_SHARE, FIRST_WAIT_MS, LONGEST_WAIT_MS,
+                FAILURES_IN_A_ROW]
         try:
             state = await self.record_script(keys=[key], args=args)
         except redis.RedisError:
