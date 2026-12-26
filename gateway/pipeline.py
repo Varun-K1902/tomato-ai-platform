@@ -26,7 +26,8 @@ from shared.money import nano_to_rupees
 from shared.pii import Redactor
 
 log = logging.getLogger("gateway.pipeline")
-CHECK_SECONDS = 3            # longest wait for a yes/no check by a small model
+CHECK_SECONDS = 1.5          # longest wait for one small model's yes or no
+TOPIC_CHECK_PROVIDERS = 3    # a wrongly blocked question is bad, so a slow check moves on to another provider
 CHECK_TOKENS = 32
 TRACE_REQUEST_CHARS = 8000
 TRACE_RESPONSE_CHARS = 4000
@@ -127,7 +128,7 @@ class ChatPipeline:
             return
 
         async def is_about(message: str, topic: str) -> bool:
-            answer = await self._ask_yes_no(TOPIC_RULE.format(topic=topic), message, record)
+            answer = await self._ask_yes_no(TOPIC_RULE.format(topic=topic), message, record, TOPIC_CHECK_PROVIDERS)
             return answer is not False  # no clear answer: block, because this is a safety rule
 
         topic = await self.topics.find_blocked(team["blocked_topics"], user_texts(body["messages"]), is_about)
@@ -165,7 +166,8 @@ class ChatPipeline:
 
         async def same_answer(old: str, new: str) -> bool:
             questions = f"Question 1: {old}\nQuestion 2: {new}"
-            return await self._ask_yes_no(SAME_ANSWER_RULE, questions, record) is True  # no clear answer: a miss
+            # One provider only: a miss is cheaper than a longer wait. No clear answer counts as a miss too.
+            return await self._ask_yes_no(SAME_ANSWER_RULE, questions, record, providers=1) is True
 
         hit = await self.cache.find(team, plan.scope, plan.body["messages"][-1]["content"], same_answer)
         record.cache_status = hit.status if hit else "miss"
@@ -175,18 +177,25 @@ class ChatPipeline:
         record.provider, record.model = "cache", hit.response["model"]
         return hit.response
 
-    async def _ask_yes_no(self, rule: str, text: str, record: RequestRecord) -> bool | None:
-        """Ask a small, fast model. Returns None if there is no clear answer."""
+    async def _ask_yes_no(self, rule: str, text: str, record: RequestRecord, providers: int) -> bool | None:
+        """Ask a small, fast model at up to this many providers. Returns None if there is no clear answer."""
         body = {"messages": [{"role": "system", "content": rule}, {"role": "user", "content": text}],
                 "temperature": 0, "max_tokens": CHECK_TOKENS}
         candidates = await self.router.candidates(await self.config.models(), "fastest", None, stream=False)
-        try:
-            async with asyncio.timeout(CHECK_SECONDS):
-                _, reply = await self.router.complete(candidates, body, record, purpose="check")
-        except (GatewayError, TimeoutError):
-            return None
-        word = (reply["choices"][0]["message"]["content"] or "").strip().lower()
-        return True if word.startswith("yes") else False if word.startswith("no") else None
+        asked = set()
+        for model in candidates:
+            if model["provider"] in asked or len(asked) == providers:
+                continue
+            asked.add(model["provider"])
+            try:
+                async with asyncio.timeout(CHECK_SECONDS):
+                    _, reply = await self.router.complete([model], body, record, purpose="check")
+            except (GatewayError, TimeoutError):
+                continue
+            word = (reply["choices"][0]["message"]["content"] or "").strip().lower()
+            if word.startswith(("yes", "no")):
+                return word.startswith("yes")
+        return None
 
     async def _reserve(self, team: dict, plan: Plan, record: RequestRecord) -> str | None:
         cost, tokens = estimate_cost(plan.candidates[0], plan.body)
@@ -302,7 +311,8 @@ class ChatPipeline:
         if reply:
             message, finish = reply["choices"][0]["message"], reply["choices"][0]["finish_reason"]
             text = message.get("content") or json.dumps(message.get("tool_calls"), ensure_ascii=False)
-            if plan.scope and record.cache_status == "miss" and finish == "stop":
+            # "length" means cut off by max_tokens. That is safe to reuse, because max_tokens is part of the cache scope.
+            if plan.scope and record.cache_status == "miss" and finish in ("stop", "length"):
                 question = plan.body["messages"][-1]["content"]
                 self.background.run(self.cache.save(record.team, plan.scope, question, reply))
             self._maybe_shadow(plan, record, text)

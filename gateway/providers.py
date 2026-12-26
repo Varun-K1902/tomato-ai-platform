@@ -36,7 +36,8 @@ def _real_providers() -> list[Provider]:
     account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
     return [
         Provider("cloudflare", f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",
-                 os.getenv("CLOUDFLARE_API_TOKEN", "") if account else "", 300, ("parallel_tool_calls",)),
+                 os.getenv("CLOUDFLARE_API_TOKEN", "") if account else "", 300, ("parallel_tool_calls",),
+                 (("chat_template_kwargs", {"enable_thinking": False}),)),  # or Gemma thinks until it has no tokens left
         Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
                  os.getenv("GEMINI_API_KEY", ""), 12, ("parallel_tool_calls", "seed")),
         Provider("sarvam", "https://api.sarvam.ai/v2", os.getenv("SARVAM_API_KEY", ""), 50,

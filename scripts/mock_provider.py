@@ -65,12 +65,14 @@ async def chat(provider: str, request: Request):
         return JSONResponse({"error": "down"}, status_code=500)
     if f"BUSY:{provider}" in last:
         return JSONResponse({"error": "busy"}, status_code=429, headers={"Retry-After": "30"})
+    if f"SLOW:{provider}" in last:
+        await asyncio.sleep(3)
     message = {"role": "assistant"} | answer(body)
     if "EMPTY" in last and provider == "mock-a":
         message = {"role": "assistant", "content": ""}
     text = message.get("content") or ""
     usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
-    finish = "tool_calls" if message.get("tool_calls") else "stop"
+    finish = "tool_calls" if message.get("tool_calls") else "length" if "CUT_OFF" in last else "stop"
     if not body.get("stream"):
         await asyncio.sleep(DELAY)
         return {"id": "x", "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage}

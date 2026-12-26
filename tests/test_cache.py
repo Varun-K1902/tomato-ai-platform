@@ -43,6 +43,12 @@ def test_look_alikes_miss(first, second):
     assert [cache_status(key, first), cache_status(key, second)] == ["miss", "miss"]
 
 
+def test_answer_cut_off_by_the_token_limit():
+    key, text = new_key(), "CUT_OFF Tell me about rice"
+    assert [cache_status(key, text, max_tokens=5) for _ in range(2)] == ["miss", "hit"]
+    assert cache_status(key, text, max_tokens=500) == "miss"  # a longer answer was asked for
+
+
 def test_teams_never_share():
     assert [cache_status(new_key(), "What is an idli?") for _ in range(2)] == ["miss", "miss"]
 

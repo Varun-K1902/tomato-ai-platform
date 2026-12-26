@@ -148,12 +148,14 @@ class Router:
         raise self._all_failed(errors)
 
     async def _try_once(self, model: dict, record: RequestRecord, purpose: str, action, chaos: bool):
-        started, outcome = time.perf_counter(), "ok"
+        started, outcome = time.perf_counter(), "stopped before it answered"
         try:
             if chaos:
                 raise ProviderError(503, "failure requested by the X-Tomato-Chaos header")
             self.background.run(self._count_request(model["provider"]))
-            return await action(model), (time.perf_counter() - started) * 1000
+            result = await action(model)
+            outcome = "ok"
+            return result, (time.perf_counter() - started) * 1000
         except ProviderError as error:
             outcome = f"{error.status} {error.message[:120]}"
             log.warning("provider=%s model=%s status=%s trace=%s", model["provider"], model["name"], error.status,

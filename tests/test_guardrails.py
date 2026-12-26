@@ -42,6 +42,14 @@ def test_topic_hidden_at_the_end_of_a_long_text():
     assert chat(new_key(blocked_topics=["cricket betting"]), text).status_code == 400
 
 
+def test_slow_topic_check_asks_another_provider():
+    """Two providers are too slow. The third says the question is fine, so it must not be blocked."""
+    reply = chat(new_key(blocked_topics=["cricket betting"]), "Who won the cricket match? SLOW:mock-a SLOW:mock-b")
+    assert reply.status_code == 200, reply.text
+    checks = {a["provider"]: a["result"] for a in trace_of(admin(), reply)["attempts"] if a["purpose"] == "check"}
+    assert checks.pop("mock-c") == "ok" and all(result != "ok" for result in checks.values())
+
+
 def test_other_teams_are_not_blocked():
     assert chat(new_key(), "Tell me about cricket betting").status_code == 200
 

@@ -8,7 +8,9 @@ import numpy as np
 from gateway.embeddings import Embedder
 from gateway.errors import GatewayError
 
-MAYBE_RELATED = 0.20       # below this similarity a message has nothing to do with the topic
+# Below this similarity a message is allowed without asking a model. It is low on purpose: Hindi written in English
+# letters scores as low as unrelated text. With 0.20 we missed 3 of 22 messages that had to be blocked, with 0.08 one.
+MAYBE_RELATED = 0.08
 PIECE_CHARS = 400          # long messages are checked in pieces, so a topic cannot hide at the end
 MAX_PIECES = 12
 ERROR_LIMIT = 400
