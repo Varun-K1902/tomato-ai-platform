@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- A second lock against XSS. The code never turns data into HTML. If a mistake ever did, the browser would still
+       refuse to run it, because only script files from this address are allowed. -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'self'">
+  <title>Tomato AI Platform</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%23c43c25'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <!-- app.js has the shared tools. Each other file adds its own pages to it. No build step: these are the real files. -->
+  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/pages-dashboard.js"></script>
+  <script type="module" src="/static/pages-traces.js"></script>
+  <script type="module" src="/static/pages-teams.js"></script>
+  <script type="module" src="/static/pages-prompts.js"></script>
+  <script type="module" src="/static/pages-evals.js"></script>
+  <script type="module" src="/static/pages-routes.js"></script>
+  <script type="module" src="/static/pages-activity.js"></script>
+</head>
+<body>
+  <main id="login" hidden>
+    <h1>Tomato AI Platform</h1>
+    <p>Log in to see traffic, costs, prompts and evals.</p>
+  </main>
+
+  <div id="app" hidden>
+    <header id="side">
+      <p class="brand"><span class="brand-mark" aria-hidden="true"></span>Tomato AI Platform</p>
+      <nav aria-label="Main">
+        <a href="#/dashboard">Dashboard</a>
+        <a href="#/traces">Traces</a>
+        <a href="#/teams">Teams</a>
+        <a href="#/prompts">Prompts</a>
+        <a href="#/evals">Evals</a>
+        <a href="#/routes">Routes</a>
+        <a href="#/activity">Activity</a>
+      </nav>
+      <div class="side-end">
+        <a href="/agent" target="_blank" rel="noopener">Open refund agent</a>
+        <p>Logged in as <strong id="user"></strong></p>
+        <button type="button" id="logout">Log out</button>
+        <p class="quiet">Times are Indian time (IST).</p>
+      </div>
+    </header>
+    <main id="main" tabindex="-1"></main>
+  </div>
+
+  <p id="notice" role="status"></p>
+  <noscript>This site needs JavaScript.</noscript>
+</body>
+</html>

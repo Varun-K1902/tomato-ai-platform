@@ -3,6 +3,7 @@
 	header X-Content-Type-Options nosniff
 	header X-Frame-Options DENY
 	header Referrer-Policy same-origin
+	header ?Cache-Control no-cache    # browsers ask if a file changed, so they never mix old and new scripts
 
 	@gateway path /v1/* /healthz
 	handle @gateway {

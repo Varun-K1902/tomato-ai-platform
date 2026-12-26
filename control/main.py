@@ -4,12 +4,13 @@ import logging
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from control import mcp_tools, queries
 from control.auth import (COOKIE, SESSION_SECONDS, WRONG_PASSWORDS_PER_MINUTE, check_password, count_for_address,
@@ -25,6 +26,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 STATIC = Path(__file__).parent / "static"
 HOOK_TEAMS_PER_HOUR = 300        # per address: plenty for a test suite, too few to flood the database
 HOOK_DEFAULT_RPM = 600
+HOOK_ACTOR = "eval hook"
 HOOK_DEFAULT_BUDGET_INR = 25
 MAX_EVAL_MODELS = 4
 MAX_DATASET_ITEMS = 200
@@ -82,7 +84,7 @@ async def create_eval_team(request: Request, body: HookTeam | None = None):
     budget = HOOK_DEFAULT_BUDGET_INR if body.budget_inr is None else body.budget_inr
     topics = [topic.strip() for topic in body.blocked_topics or [] if topic.strip()]
     _, key = await app.state.changes.create_team(
-        "eval hook", f"eval-{secrets.token_hex(5)}", HOOK_DEFAULT_RPM if body.rpm is None else body.rpm,
+        HOOK_ACTOR, f"eval-{secrets.token_hex(5)}", HOOK_DEFAULT_RPM if body.rpm is None else body.rpm,
         source="eval_hook", budget_nano=rupees_to_nano(budget), blocked_topics=topics)
     return {"api_key": key}
 
@@ -204,7 +206,7 @@ class TeamChange(BaseModel):
 
 
 class NewTeam(TeamChange):
-    name: str = Field(min_length=1, max_length=80)
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
     rpm: int = Field(60, ge=0, le=100_000)
 
 
@@ -220,7 +222,7 @@ async def teams(_: str = Depends(current_user)):
 
 @app.post("/admin/api/teams")
 async def create_team(body: NewTeam, user: str = Depends(current_user)):
-    team_id, key = await app.state.changes.create_team(user, body.name.strip(), body.rpm, **body.columns())
+    team_id, key = await app.state.changes.create_team(user, body.name, body.rpm, **body.columns())
     return {"id": team_id, "api_key": key}
 
 
@@ -406,7 +408,10 @@ async def eval_report(run_id: int, _: str = Depends(current_user)):
 
 @app.get("/admin/api/audit")
 async def audit(_: str = Depends(current_user)):
-    return [dict(row) for row in await app.state.postgres.fetch("SELECT * FROM audit_log ORDER BY id DESC LIMIT 100")]
+    # Teams made by the test hook are logged too, but they would push real changes off this list.
+    rows = await app.state.postgres.fetch(
+        "SELECT * FROM audit_log WHERE actor <> $1 ORDER BY id DESC LIMIT 100", HOOK_ACTOR)
+    return [dict(row) for row in rows]
 
 
 # ---------- pages ----------

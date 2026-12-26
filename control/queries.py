@@ -80,13 +80,13 @@ EVAL_ANSWERS = """
     FROM eval_results r JOIN dataset_items i ON i.id = r.item_id WHERE r.run_id = $1 ORDER BY i.id, r.version, r.model"""
 
 AB_RESULTS = """
-    SELECT r.ab_variant AS variant, min(r.model) AS model, count(*) AS requests,
+    SELECT r.ab_variant AS variant, r.model, count(*) AS requests,
            count(*) FILTER (WHERE r.status >= 500) AS errors, avg(r.cost_nano)::bigint AS average_cost_nano,
            percentile_cont(0.50) WITHIN GROUP (ORDER BY r.latency_ms) FILTER (WHERE r.status = 200) AS p50_ms,
            percentile_cont(0.95) WITHIN GROUP (ORDER BY r.latency_ms) FILTER (WHERE r.status = 200) AS p95_ms,
            count(*) FILTER (WHERE f.score = 1) AS thumbs_up, count(*) FILTER (WHERE f.score = -1) AS thumbs_down
     FROM traces r LEFT JOIN feedback f ON f.trace_id = r.id
-    WHERE r.route = $1 AND r.ab_variant IS NOT NULL GROUP BY r.ab_variant ORDER BY r.ab_variant"""
+    WHERE r.route = $1 AND r.ab_variant IS NOT NULL GROUP BY r.ab_variant, r.model ORDER BY r.ab_variant, requests DESC"""
 
 SHADOW_SUMMARY = """
     SELECT route, primary_model, candidate_model, count(*) AS compared, count(*) FILTER (WHERE error IS NOT NULL) AS errors,
