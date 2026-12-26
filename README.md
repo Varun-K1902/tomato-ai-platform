@@ -69,7 +69,8 @@ Any OpenAI SDK works: set `base_url` to `<address>/v1`.
 
 ## Feature status
 
-All of these are built and covered by tests that run against **fake providers**.
+All of these are built. 148 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
+providers (Cloudflare, Gemini and Groq, 27 December 2026).
 
 | | Feature | Where to see it |
 |---|---|---|
@@ -85,6 +86,20 @@ All of these are built and covered by tests that run against **fake providers**.
 | G2 | Load test with 50 streams | Below |
 | G3 | Shadow traffic with a comparison report | Routes page |
 | Bonus | MCP server, A/B routing with live metrics, personal data in Hindi | `/mcp`, Routes page, `shared/pii.py` |
+
+## A real prompt comparison
+
+The `refund-classifier` prompt on the 20 messages of `refund-intents`, with real models:
+
+| Prompt | Model | Correct | p50 | Cost of 20 answers |
+|---|---|---|---|---|
+| v1 | gemma-4-26b | 95% | 426 ms | ₹0.011 |
+| v1 | gpt-oss-20b | 85% | 489 ms | ₹0.064 |
+| v2 | gemma-4-26b | 100% | 416 ms | ₹0.029 |
+| v2 | gpt-oss-20b | 100% | 464 ms | ₹0.099 |
+
+v2 explains each label. It is more accurate and costs more, because the prompt is longer. 20 messages are enough to see a
+difference this clear, and too few to say that v2 is always right.
 
 ## Load test
 
@@ -112,7 +127,7 @@ docker run --rm --network tomato-test_default -v "$PWD:/app:ro" tomato-platform 
 
 ```bash
 docker compose -p tomato-test -f docker-compose.test.yml up -d --build
-sh scripts/run_tests.sh                               # 146 tests, about a minute
+sh scripts/run_tests.sh                               # 148 tests, about a minute
 python -m scripts.verify_live https://your-address    # checks every point of the brief on a live address
 ```
 
@@ -138,7 +153,7 @@ This project was built with Claude Code (Claude Opus 5.6), which wrote most of t
 |---|---|---|
 | Plan | Compared designs, tools and free providers | A second AI reviewer found 12 problems in the plan, all handled before coding |
 | Cache | First idea was a similarity threshold | A measurement showed that opposite questions score 0.99, so the design changed |
-| Code | Wrote the services | 146 tests against fake providers |
+| Code | Wrote the services | 148 tests with fake providers, 21 checks with real ones |
 | Admin site | A separate AI agent wrote the pages | Reviewed for unsafe HTML, used in a real browser |
 | Speed | Found and fixed slow spots | Load test before and after each change |
 
@@ -148,3 +163,7 @@ Mistakes the AI made, and what found them:
 - The circuit breaker opened too slowly after a lot of healthy traffic. Found by a test.
 - Each cache search converted the question's vector again for every stored row: 97 ms instead of 2 ms with 1000 rows. Found by
   timing each step under load.
+- Gemma was listed as a model without hidden thinking. It used all its tokens for thinking and returned nothing. Found by the
+  first call to the real model.
+- The cache never kept answers that were cut off by `max_tokens`, so short limits made it useless. Found with real providers.
+- A slow topic check blocked a harmless question. Found with real providers. Now a second provider is asked.

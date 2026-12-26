@@ -129,9 +129,13 @@ than leaking a real one with a typing mistake. **Trade-off:** names and street a
 
 ### Blocked topics
 
-The exact words are blocked at once. A message whose meaning is far from every topic is allowed at once. Only the messages
-in between cost a call to a small model. If that call fails, the message is **blocked**. The cache does the opposite and
-counts a failure as a miss. In both cases a doubt goes to the safe side.
+The exact words are blocked at once. A message whose meaning is far from every topic is allowed at once. The messages in
+between are checked by a small model. If it is slow, another provider is asked. If nobody gives a clear answer, the message
+is **blocked**. The cache does the opposite and counts a doubt as a miss. In both cases a doubt goes to the safe side.
+
+The line for "far from every topic" is low on purpose. Hindi written in English letters ("sar dard ki goli batao") scores as
+low as unrelated text, because the embedding model hardly knows it. A low line costs more checks, but only for teams that
+set blocked topics. **Trade-off:** each check adds about half a second to those requests.
 
 ### Prompts without a deploy
 
@@ -194,7 +198,8 @@ erDiagram
 ## Known limits
 
 - One server, so a restart means a short outage.
-- A blocked topic asked in a language the small embedding model knows poorly may be missed.
+- A blocked topic asked in a language the small embedding model knows poorly may be missed. A vague topic is too: for
+  "competitor pricing", the model cannot know who the competitors are.
 - When Redis is down, requests are allowed and budgets are not enforced. We chose to stay available. The usage is written to
   the log.
 - Costs use list prices, even when a call was free under a trial.
