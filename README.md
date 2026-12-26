@@ -1,0 +1,150 @@
+# Tomato AI Platform
+
+One OpenAI-compatible address for all of Tomato's teams. It chooses the model, survives a provider outage, enforces budgets in
+rupees, hides personal data, reuses safe answers, and records every request. A refund agent runs on it as proof.
+
+How it works and why: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Run it
+
+You need Docker, and a key for at least two providers.
+
+```bash
+cp .env.example .env      # fill in the provider keys and the secrets
+docker compose up -d --build
+```
+
+Every line of [.env.example](.env.example) says what it is for. Use `openssl rand -hex 24` for each secret. For a public
+server, set `SITE_ADDRESS` to your domain and open ports 80 and 443. HTTPS is then set up by itself.
+
+| Page | Address |
+|---|---|
+| Admin site | `/` |
+| Refund agent | `/agent` |
+| API | `/v1/chat/completions` |
+| MCP server | `/mcp` |
+
+## Test logins
+
+| For | Value |
+|---|---|
+| Admin site | user `reviewer`, password `tomato-review` |
+| MCP server (read-only) | header `Authorization: Bearer tomato-mcp-readonly` |
+| API key | `curl -X POST <address>/api/eval/team` returns a new team's key |
+
+These are public on purpose. A reviewer can use every page, but cannot change the platform's own teams.
+
+## Try it
+
+```bash
+KEY=$(curl -s -X POST $URL/api/eval/team -H "Content-Type: application/json" \
+      -d '{"rpm": 60, "budget_inr": 5, "blocked_topics": ["cricket betting"]}' | cut -d'"' -f4)
+
+# A normal request. Add "stream": true to get it word by word.
+curl -i $URL/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -d '{"model": "auto", "messages": [{"role": "user", "content": "What is a dosa?"}]}'
+
+# Pretend that one provider is down. Names come from GET /api/eval/providers.
+curl -i $URL/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -H "X-Tomato-Chaos: fail-provider=cloudflare" \
+     -d '{"model": "auto", "messages": [{"role": "user", "content": "What is an idli?"}]}'
+```
+
+Any OpenAI SDK works: set `base_url` to `<address>/v1`.
+
+| Response header | Meaning |
+|---|---|
+| `X-Tomato-Trace-Id` | Paste it on the Traces page to see everything about this request |
+| `X-Tomato-Provider`, `X-Tomato-Model` | Who answered |
+| `X-Tomato-Fallback` | `true` if another provider was tried first |
+| `X-Tomato-Cache` | `hit`, `semantic_hit`, `miss` or `bypass` |
+| `X-Tomato-Cost-INR` | Cost in rupees (not on streams, because headers are sent before the cost is known) |
+
+| Request header or field | Meaning |
+|---|---|
+| `"model"` | A route (`support-chat`, `bulk-summaries`, `careful-answers`), a model name, or anything else for the team's policy |
+| `"prompt": {"name", "variables", "version"}` | Use a prompt from the registry. Without a version, the live one is used. |
+| `X-Tomato-Cache: off` | Do not use the cache for this request |
+| `X-Tomato-Chaos: invalid-json` | Damage the first JSON reply, to see the repair work |
+
+## Feature status
+
+All of these are built and covered by tests that run against **fake providers**.
+
+| | Feature | Where to see it |
+|---|---|---|
+| M1 | Chat completions, streaming, tool calls, one key per team | `gateway/providers.py`, `gateway/streaming.py` |
+| M2 | Three policies, retry with backoff, fallback, circuit breaker | Dashboard → Providers, any trace → "What the gateway tried" |
+| M3 | Token and rupee budgets per team, requests per minute per key | Teams page, `GET /v1/usage` |
+| M4 | Semantic cache with threshold, lifetime, team isolation, hit rate | Dashboard, Teams → settings |
+| M5 | Personal data hidden, blocked topics, JSON schema with one repair | Traces → "Personal data hidden" |
+| M6 | Prompt versions, datasets, comparison runs, promotion | Prompts and Evals pages |
+| M7 | One trace per request, p50 and p95, error rate, spend by team | Dashboard and Traces pages |
+| M8 | Refund agent with four tools on a mock orders database | `/agent` |
+| G1 | Admin site for teams, keys, budgets and policies | `/` |
+| G2 | Load test with 50 streams | Below |
+| G3 | Shadow traffic with a comparison report | Routes page |
+| Bonus | MCP server, A/B routing with live metrics, personal data in Hindi | `/mcp`, Routes page, `shared/pii.py` |
+
+## Load test
+
+50 streams at the same time, 400 requests in each scenario. The fake provider sends its first word after 400 ms and one more
+every 30 ms. Overhead is the total time minus the time spent waiting for the provider.
+
+| Scenario | Overhead p95 | Errors |
+|---|---|---|
+| Cache off | 14.0 ms | 0 |
+| Cache on, every question new | 39.7 ms | 0 |
+| Cache on and blocked topics | 55.4 ms | 0 |
+
+Measured on a laptop (Ryzen 5 4600H, power-saving mode, Docker Desktop). The target is under 50 ms. The last scenario misses
+it here: a blocked topic is a safety rule, so the gateway always waits for that check. Results on this laptop vary between runs.
+The run just before this one, right after a restart, gave 18.0, 68.2 and 172.2 ms.
+
+The first version was at 264 ms with the cache off, tested with a faster fake provider. What helped most is in the git history.
+
+```bash
+docker compose -p tomato-test -f docker-compose.test.yml up -d --build
+docker run --rm --network tomato-test_default -v "$PWD:/app:ro" tomato-platform python -m scripts.load_test
+```
+
+## Tests
+
+```bash
+docker compose -p tomato-test -f docker-compose.test.yml up -d --build
+sh scripts/run_tests.sh                               # 146 tests, about a minute
+python -m scripts.verify_live https://your-address    # checks every point of the brief on a live address
+```
+
+The tests use fake providers, so they are free and can trigger every kind of failure. `verify_live` uses only the public address.
+
+## Folders
+
+| Folder | What is in it |
+|---|---|
+| `gateway/` | The hot path. Start with `ChatPipeline.handle()` in `pipeline.py`. |
+| `control/` | Admin API and site, test hooks, MCP server |
+| `workers/` | Trace worker and eval worker |
+| `agent/` | Refund agent |
+| `shared/` | Settings, money, keys, personal data |
+| `db/` | Tables and starting data |
+| `scripts/`, `tests/` | Load test, live checker, fake provider, tests |
+
+## AI usage log
+
+This project was built with Claude Code (Claude Opus 5.6), which wrote most of the code, the tests and these documents.
+
+| Step | What AI did | How it was checked |
+|---|---|---|
+| Plan | Compared designs, tools and free providers | A second AI reviewer found 12 problems in the plan, all handled before coding |
+| Cache | First idea was a similarity threshold | A measurement showed that opposite questions score 0.99, so the design changed |
+| Code | Wrote the services | 146 tests against fake providers |
+| Admin site | A separate AI agent wrote the pages | Reviewed for unsafe HTML, used in a real browser |
+| Speed | Found and fixed slow spots | Load test before and after each change |
+
+Mistakes the AI made, and what found them:
+
+- After a prompt was promoted, the cache still served the old version's answer. Found by a test.
+- The circuit breaker opened too slowly after a lot of healthy traffic. Found by a test.
+- Each cache search converted the question's vector again for every stored row: 97 ms instead of 2 ms with 1000 rows. Found by
+  timing each step under load.
