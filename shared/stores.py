@@ -1,0 +1,28 @@
+"""Connections to Postgres and Redis, shared by every service."""
+import json
+
+import asyncpg
+import redis.asyncio as redis
+
+from shared import settings
+
+
+async def _use_json(connection: asyncpg.Connection) -> None:
+    """Let us pass and receive normal Python objects for JSONB columns."""
+    await connection.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
+
+
+async def connect_postgres(max_size: int = 10) -> asyncpg.Pool:
+    return await asyncpg.create_pool(
+        settings.DATABASE_URL, min_size=1, max_size=max_size, init=_use_json, command_timeout=10
+    )
+
+
+def connect_redis() -> redis.Redis:
+    # Short timeouts: a slow Redis must not make every request slow.
+    return redis.from_url(settings.REDIS_URL, decode_responses=True, socket_timeout=1, socket_connect_timeout=1)
+
+
+def connect_redis_worker() -> redis.Redis:
+    """Workers wait for new messages for a few seconds, so they need a longer timeout."""
+    return redis.from_url(settings.REDIS_URL, decode_responses=True, socket_timeout=30)
