@@ -76,7 +76,7 @@ with `{"trace_id": "...", "score": 1}` (or `-1`) adds a thumbs up or down to the
 
 ## Feature status
 
-All of these are built. 259 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
+All of these are built. G2 meets its speed target only in part. 259 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
 providers on the live link (Cloudflare, Gemini and Groq, 27 December 2026).
 
 | | Feature | Where to see it |
@@ -90,7 +90,7 @@ providers on the live link (Cloudflare, Gemini and Groq, 27 December 2026).
 | M7 | One trace per request, p50 and p95, error rate, spend by team | Dashboard and Traces pages |
 | M8 | Refund agent with four tools on a mock orders database | `/agent` |
 | G1 | Admin site for teams, keys, budgets and policies | `/` |
-| G2 | Load test with 50 streams | Below |
+| G2 | Load test with 50 streams. Under 50 ms on a laptop without the cache, not on the small live server | Below |
 | G3 | Shadow traffic with a comparison report | Routes page |
 | Bonus | MCP server, A/B routing with live metrics, personal data in Hindi | `/mcp`, Routes page, `shared/pii.py` |
 
@@ -123,6 +123,17 @@ under 50 ms.
 Measured on a laptop (Ryzen 5 4600H, power-saving mode, Docker Desktop) that also runs the fake provider, the test client and all
 other services. The gateway alone is on target, and with the cache it is close. Blocked topics miss it here: they are a safety rule,
 so the gateway never skips that check, and it means an embedding and a second model call for each request.
+
+**On the live server the target is missed.** It has 2 shared processors (Google Cloud e2-standard-2), and during this test they also
+ran the test client, the fake provider, a second copy of every service and the live site:
+
+| Scenario | Overhead p95, run 1 | Run 2 | Errors |
+|---|---|---|---|
+| Cache off | 248.1 ms | 445.1 ms | 0 |
+| Cache on, every question new | 575.3 ms | 555.7 ms | 0 |
+| Cache on and blocked topics | 827.8 ms | 890.7 ms | 0 |
+
+The code is the same, so we think the processors are the limit. We have not yet proved it with a larger server. No request failed.
 
 What helped most, measured before and after: the first version was at 264 ms with the cache off. Running the gateway as two
 processes lowered the three scenarios from 51, 90 and 262 ms to 32, 49 and 68 ms. The other steps are in the git history.
