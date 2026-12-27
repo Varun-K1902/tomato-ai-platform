@@ -35,12 +35,12 @@ class Router:
         self.breaker = breaker
         self.redis = redis_client
 
-    async def candidates(self, models: dict[str, dict], policy: str, named: str | None, stream: bool) -> list[dict]:
-        """All usable models, best first. A model the caller named goes to the front."""
+    async def candidates(self, models: dict[str, dict], policy: str, named: str | None, timing: str) -> list[dict]:
+        """All usable models, best first. A model the caller named goes to the front. For timing see timing_of()."""
         usable = [model for model in models.values() if model["provider"] in self.client.providers]
         if not usable:
             return []
-        latency, busy = await self._live_signals(usable, stream)
+        latency, busy = await self._live_signals(usable, timing)
         order = {
             "cheapest": lambda m: Decimal(m["input_usd"]) + Decimal(m["output_usd"]),
             "fastest": lambda m: latency.get(m["name"], m["typical_latency_ms"]),
@@ -48,11 +48,11 @@ class Router:
         }[policy]
         return sorted(usable, key=lambda m: (m["name"] != named, m["provider"] in busy, order(m)))
 
-    async def _live_signals(self, models: list[dict], stream: bool) -> tuple[dict[str, float], set[str]]:
+    async def _live_signals(self, models: list[dict], timing: str) -> tuple[dict[str, float], set[str]]:
         providers = sorted({model["provider"] for model in models})
         try:
             async with self.redis.pipeline(transaction=False) as pipe:
-                pipe.mget([self._latency_key(model["name"], stream) for model in models])
+                pipe.mget([self._latency_key(model["name"], timing) for model in models])
                 for provider in providers:
                     pipe.get(self._minute_key(provider))
                 latency, *counts = await pipe.execute()
@@ -143,7 +143,7 @@ class Router:
                     break
                 # The caller does not have to wait while we write these notes down.
                 self.background.run(self.breaker.record(breaker_key, success=True))
-                self.background.run(self._remember_latency(model["name"], elapsed, stream))
+                self.background.run(self._remember_latency(model["name"], elapsed, timing_of(purpose, stream)))
                 if purpose == "answer":
                     record.provider, record.model = provider, model["name"]
                     record.fallback = record.fallback or bool(failed)
@@ -203,8 +203,8 @@ class Router:
         except redis.RedisError:
             pass  # only used to avoid busy providers, so losing one count is harmless
 
-    async def _remember_latency(self, model_name: str, sample_ms: float, stream: bool) -> None:
-        key = self._latency_key(model_name, stream)
+    async def _remember_latency(self, model_name: str, sample_ms: float, timing: str) -> None:
+        key = self._latency_key(model_name, timing)
         try:
             old = await self.redis.get(key)
             average = sample_ms if old is None else float(old) * (1 - SMOOTHING) + sample_ms * SMOOTHING
@@ -214,13 +214,19 @@ class Router:
             pass  # routing falls back to the typical latency in the models table
 
     @staticmethod
-    def _latency_key(model_name: str, stream: bool) -> str:
-        # Time to the first word and time to a full reply are different things, so they are kept apart.
-        return f"latency:{'first_token' if stream else 'full_reply'}:{model_name}"
+    def _latency_key(model_name: str, timing: str) -> str:
+        return f"latency:{timing}:{model_name}"
 
     @staticmethod
     def _minute_key(provider: str) -> str:
         return f"provider:rpm:{provider}:{int(time.time() // 60)}"
+
+
+def timing_of(purpose: str, stream: bool) -> str:
+    """What we measured. Kept apart, because a model that is quick with one word may be slow with a long answer."""
+    if purpose == "check":
+        return "check"
+    return "first_token" if stream else "full_reply"
 
 
 def cost_of(model: dict, usage: dict) -> int:

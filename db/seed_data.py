@@ -3,12 +3,12 @@ from datetime import date
 
 # name, provider, name at the provider, quality, typical latency ms, thinks first, provider enforces JSON schema
 MODELS = [
-    ("gemma-4-26b", "cloudflare", "@cf/google/gemma-4-26b-a4b-it", 70, 1200, False, False),
-    ("gpt-oss-20b", "cloudflare", "@cf/openai/gpt-oss-20b", 72, 1500, True, False),
+    ("gemma-4-26b", "cloudflare", "@cf/google/gemma-4-26b-a4b-it", 70, 700, False, False),
+    ("gpt-oss-20b", "cloudflare", "@cf/openai/gpt-oss-20b", 72, 500, True, False),
     ("gemini-3.5-flash-lite", "gemini", "gemini-3.5-flash-lite", 82, 900, False, True),
     ("sarvam-105b", "sarvam", "sarvam-105b", 78, 1300, False, True),
     ("deepseek-v4.1-flash", "sarvam", "deepseekv4.1-flash-1214", 80, 1400, False, True),
-    ("gpt-oss-20b-groq", "groq", "openai/gpt-oss-20b", 71, 600, True, True),
+    ("gpt-oss-20b-groq", "groq", "openai/gpt-oss-20b", 71, 350, True, True),
 ]
 # List prices in US dollars per one million tokens (input, output), found on 26 Dec 2026.
 # Sarvam lists ₹10/₹25 and ₹14/₹55, converted at 92.95.

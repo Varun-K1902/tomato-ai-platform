@@ -19,7 +19,7 @@ from gateway.limits import Limits, Spend
 from gateway.providers import clean_usage
 from gateway.record import RequestRecord
 from gateway.request_body import fill_in_prompt, redact_messages, redact_tools, validate
-from gateway.router import Router, cost_of, estimate_cost
+from gateway.router import Router, cost_of, estimate_cost, timing_of
 from gateway.streaming import DONE, StreamCleaner, error_event, public_usage, sse
 from shared.clean_text import without_broken_characters
 from shared.keys import hash_key
@@ -28,7 +28,8 @@ from shared.pii import Redactor
 
 log = logging.getLogger("gateway.pipeline")
 CHECK_SECONDS = 1.5          # longest wait for one small model's yes or no
-TOPIC_CHECK_PROVIDERS = 3    # a wrongly blocked question is bad, so a slow check moves on to another provider
+TOPIC_CHECK_PROVIDERS = 3    # when a check is slow or fails, we ask another provider, up to this many
+CACHE_CHECK_PROVIDERS = 2    # fewer, because a miss is cheaper than a long wait
 CHECK_TOKENS = 32
 MAX_BODY_BYTES = 1_000_000   # about 250,000 tokens, more than our models can read
 TRACE_REQUEST_CHARS = 8000
@@ -163,7 +164,7 @@ class ChatPipeline:
         if route and route["ab_model_b"]:
             record.ab_variant = pick_variant(route, str(body.get("user") or record.session_id or record.trace_id))
             named = route["ab_model_a"] if record.ab_variant == "A" else route["ab_model_b"]
-        candidates = await self.router.candidates(models, record.policy, named, record.stream)
+        candidates = await self.router.candidates(models, record.policy, named, timing_of("answer", record.stream))
         if request.headers.get("x-tomato-no-fallback") and named:  # evals must measure the model they asked for
             candidates = [model for model in candidates if model["name"] == named]
         if not candidates:
@@ -181,8 +182,8 @@ class ChatPipeline:
 
         async def same_answer(old: str, new: str) -> bool:
             questions = f"Question 1: {old}\nQuestion 2: {new}"
-            # One provider only: a miss is cheaper than a longer wait. No clear answer counts as a miss too.
-            return await self._ask_yes_no(SAME_ANSWER_RULE, questions, record, providers=1) is True
+            answer = await self._ask_yes_no(SAME_ANSWER_RULE, questions, record, CACHE_CHECK_PROVIDERS)
+            return answer is True  # no clear answer counts as a miss
 
         hit = await self.cache.find(team, plan.scope, plan.body["messages"][-1]["content"], same_answer)
         record.cache_status = hit.status if hit else "miss"
@@ -196,7 +197,7 @@ class ChatPipeline:
         """Ask a small, fast model at up to this many providers. Returns None if there is no clear answer."""
         body = {"messages": [{"role": "system", "content": rule}, {"role": "user", "content": text}],
                 "temperature": 0, "max_tokens": CHECK_TOKENS}
-        candidates = await self.router.candidates(await self.config.models(), "fastest", None, stream=False)
+        candidates = await self.router.candidates(await self.config.models(), "fastest", None, timing_of("check", False))
         candidates.sort(key=lambda model: model["thinks"])  # a model that thinks first is slow for one word
         asked = set()
         for model in candidates:

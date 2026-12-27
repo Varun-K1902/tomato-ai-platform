@@ -18,7 +18,8 @@ async def add_models(db: asyncpg.Connection) -> None:
     prices = data.PRICES + (data.MOCK_PRICES if settings.MOCK_PROVIDERS else [])
     await db.executemany(
         """INSERT INTO models (name, provider, upstream_id, quality, typical_latency_ms, thinks, json_schema)
-           VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING""", models)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (name) DO UPDATE SET typical_latency_ms = EXCLUDED.typical_latency_ms""", models)
     await db.executemany(
         """INSERT INTO model_prices (model, starts_on, input_usd_per_1m, output_usd_per_1m)
            VALUES ($1, $2, $3::text::numeric, $4::text::numeric) ON CONFLICT DO NOTHING""", prices)
