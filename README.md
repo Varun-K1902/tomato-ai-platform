@@ -76,12 +76,12 @@ with `{"trace_id": "...", "score": 1}` (or `-1`) adds a thumbs up or down to the
 
 ## Feature status
 
-All of these are built. G2 meets its speed target only in part. 259 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
+All of these are built. G2 meets its speed target only in part. 270 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
 providers on the live link (Cloudflare, Gemini and Groq, 27 December 2026).
 
 | | Feature | Where to see it |
 |---|---|---|
-| M1 | Chat completions, streaming, tool calls, one key per team | `gateway/providers.py`, `gateway/streaming.py` |
+| M1 | Chat completions, streaming, tool calls, each team with its own keys | `gateway/providers.py`, `gateway/streaming.py` |
 | M2 | Three policies, retry with backoff, fallback, circuit breaker | Dashboard → Providers, any trace → "What the gateway tried" |
 | M3 | Token and rupee budgets per team, requests per minute per key | Teams page, `GET /v1/usage` |
 | M4 | Semantic cache with threshold, lifetime, team isolation, hit rate | Dashboard, Teams → settings |
@@ -147,7 +147,7 @@ docker run --rm --network tomato-test_default -v "$PWD:/app:ro" tomato-platform 
 
 ```bash
 docker compose -p tomato-test -f docker-compose.test.yml up -d --build
-sh scripts/run_tests.sh                               # 259 tests, about a minute
+sh scripts/run_tests.sh                               # 270 tests, about a minute
 python -m scripts.verify_live https://your-address    # checks every point of the brief on a live address
 ```
 
@@ -173,8 +173,9 @@ This project was built with Claude Code (Claude Opus 5.6), which wrote most of t
 |---|---|---|
 | Plan | Compared designs, tools and free providers | A second AI reviewer found 12 problems in the plan, all handled before coding |
 | Cache | First idea was a similarity threshold | A measurement showed that opposite questions score 0.99, so the design changed |
-| Code | Wrote the services | 259 tests with fake providers, 21 checks with real ones |
+| Code | Wrote the services | 270 tests with fake providers, 21 checks with real ones |
 | Attack | One AI agent reviewed the code, another used the platform as a strict judge | Each listed 15 problems. The fixes are in the history, and `tests/test_judge_findings.py` and `tests/test_hostile_input.py` guard them |
+| Second review | ChatGPT read the brief and the code, and listed 32 findings | The ones that looked serious were tried on a running copy. Four bugs and four mistakes in these documents were fixed, each bug with a test |
 | Admin site | A separate AI agent wrote the pages | Reviewed for unsafe HTML, used in a real browser |
 | Speed | Found and fixed slow spots | Load test before and after each change |
 

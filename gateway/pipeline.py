@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -31,6 +32,7 @@ CHECK_SECONDS = 1.5          # longest wait for one small model's yes or no
 TOPIC_CHECK_PROVIDERS = 3    # when a check is slow or fails, we ask another provider, up to this many
 CACHE_CHECK_PROVIDERS = 2    # fewer, because a miss is cheaper than a long wait
 CHECK_TOKENS = 32
+YES_OR_NO = re.compile(r"\W*(yes|no)\b", re.IGNORECASE)  # the whole word, because "not sure" is not a no
 MAX_BODY_BYTES = 1_000_000   # about 250,000 tokens, more than our models can read
 TRACE_REQUEST_CHARS = 8000
 SESSION_ID_CHARS = 200
@@ -76,20 +78,24 @@ class ChatPipeline:
         record = self._start_record(request, team)
         ticket = None
         try:
-            spent, version = await self.limits.check(team, record.trace_id)            # 2 and 3
-            self.config.use_version(version)
+            usage = await self.limits.read(team, record.trace_id)
+            self.config.use_version(usage.version)
             if self.config.version != version_before:  # a setting was changed, so read this team again
+                old_rpm = team["rpm"]
                 record.team = team = await self.check_key(request)
+                if team["rpm"] != old_rpm:
+                    usage = await self.limits.read(team, record.trace_id)
+            self.limits.refuse_if_over(team, usage)                                    # 2 and 3
             body = await self._read_body(request, record)                              # 4 and 5
             await self._check_topics(team, body, record)                               # 6
-            plan = await self._make_plan(request, team, body, record, spent)
-            cached = await self._look_in_cache(team, plan, record)                     # 7
+            plan = await self._make_plan(request, team, body, record, usage.spend)     # 7
+            cached = await self._look_in_cache(team, plan, record)                     # 8
             if cached:
                 return await self._answer(plan, record, cached)
-            plan.ticket = ticket = await self._reserve(team, plan, record)             # 8
-            if record.stream and not plan.schema:
-                return await self._stream(plan, record)                                # 9, 10, 12, 13
-            reply = await self._full_reply(plan, record)                               # 9, 10, 11
+            plan.ticket = ticket = await self._reserve(team, plan, record)             # 9
+            if record.stream and plan.schema is None:
+                return await self._stream(plan, record)                                # 10, 12, 13
+            reply = await self._full_reply(plan, record)                               # 10, 11
             return await self._answer(plan, record, reply)                             # 12, 13
         except GatewayError as error:
             return await self._fail(error, record, ticket)
@@ -151,7 +157,7 @@ class ChatPipeline:
             names = " or ".join(f"'{topic}'" for topic in found)
             raise GatewayError(400, "content_filter", f"Blocked by policy: this team may not ask about {names}.")
 
-    # ---------- steps 7 to 9: cache, budget and route ----------
+    # ---------- steps 7 to 9: route, cache and budget ----------
 
     async def _make_plan(self, request: Request, team: dict, body: dict, record: RequestRecord, spent: Spend) -> Plan:
         schema = guardrails.wanted_schema(body)
@@ -209,9 +215,9 @@ class ChatPipeline:
                     _, reply = await self.router.complete([model], body, record, purpose="check")
             except (GatewayError, TimeoutError):
                 continue
-            word = (reply["choices"][0]["message"]["content"] or "").strip().lower()
-            if word.startswith(("yes", "no")):
-                return word.startswith("yes")
+            verdict = YES_OR_NO.match(reply["choices"][0]["message"]["content"] or "")
+            if verdict:
+                return verdict.group(1).lower() == "yes"
         return None
 
     async def _reserve(self, team: dict, plan: Plan, record: RequestRecord) -> str | None:
@@ -222,7 +228,7 @@ class ChatPipeline:
 
     async def _full_reply(self, plan: Plan, record: RequestRecord) -> dict:
         model, reply = await self.router.complete(plan.candidates, plan.body, record)
-        if not plan.schema or reply["choices"][0]["message"].get("tool_calls"):
+        if plan.schema is None or reply["choices"][0]["message"].get("tool_calls"):
             return reply
         content = reply["choices"][0]["message"]["content"]
         if record.chaos and "invalid-json" in record.chaos:

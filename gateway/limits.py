@@ -27,6 +27,7 @@ RATE_LIMIT_SCRIPT = """
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, now - 60000)
+redis.call('ZREM', KEYS[1], ARGV[2])  -- a request that is checked again must not count twice
 if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
   local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
   if oldest[2] then return {0, oldest[2] + 60000 - now} end
@@ -70,6 +71,16 @@ class Spend:
     tokens: int
 
 
+@dataclass
+class Usage:
+    """What Redis knows about a team at the start of a request."""
+    allowed: bool               # False: the key is over its requests per minute
+    wait_ms: float
+    spend: Spend                # this month
+    platform_today: int
+    version: int                # of the settings, read here to save a trip
+
+
 class Limits:
     def __init__(self, redis_client: redis.Redis, postgres: asyncpg.Pool):
         self.redis = redis_client
@@ -78,10 +89,8 @@ class Limits:
         self.reserve_script = redis_client.register_script(RESERVE_SCRIPT)
         self.local_requests: dict[int, deque] = defaultdict(deque)
 
-    async def check(self, team: dict, request_id: str) -> tuple[Spend, int]:
-        """Refuse a key over its request limit or a team with no budget left.
-
-        Returns this month's spend, and the version of the settings, which is read here to save a trip.
+    async def read(self, team: dict, request_id: str) -> Usage:
+        """Count this request and read the team's usage. It does not refuse anything yet: see refuse_if_over().
 
         Everything is read in one trip to Redis, because every trip adds to every request's waiting time.
         """
@@ -97,16 +106,19 @@ class Limits:
             log.error("Redis unavailable, using a limit inside this process only")
             allowed, wait_ms = self._check_rate_locally(key_id, rpm)
             cost, tokens, platform_today, version = 0, 0, 0, 0
-        if not allowed:
-            wait = max(1, -(-int(float(wait_ms)) // 1000))
-            raise GatewayError(429, "rate_limit_exceeded",
-                               f"This key is limited to {rpm} requests per minute. Try again in {wait} seconds.", wait)
-        if int(platform_today or 0) >= rupees_to_nano(settings.PLATFORM_DAILY_CAP_INR):
-            raise GatewayError(429, "platform_cap_reached", "The platform's daily spending cap is reached.", 3600)
         spend = await self._restore_month(team["team_id"]) if cost is None else Spend(int(cost), int(tokens or 0))
-        if self._is_exhausted(team, spend):
+        return Usage(bool(allowed), float(wait_ms), spend, int(platform_today or 0), int(version or 0))
+
+    def refuse_if_over(self, team: dict, usage: Usage) -> None:
+        """Refuse a key over its request limit or a team with no budget left."""
+        if not usage.allowed:
+            wait = max(1, -(-int(usage.wait_ms) // 1000))
+            raise GatewayError(429, "rate_limit_exceeded", f"This key is limited to {team['rpm']} requests per minute. "
+                                                           f"Try again in {wait} seconds.", wait)
+        if usage.platform_today >= rupees_to_nano(settings.PLATFORM_DAILY_CAP_INR):
+            raise GatewayError(429, "platform_cap_reached", "The platform's daily spending cap is reached.", 3600)
+        if self._is_exhausted(team, usage.spend):
             raise self._budget_error(team)
-        return spend, int(version or 0)
 
     def _check_rate_locally(self, key_id: int, rpm: int) -> tuple[bool, float]:
         times, now = self.local_requests[key_id], time.monotonic()

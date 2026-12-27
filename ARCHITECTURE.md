@@ -31,7 +31,7 @@ Solid lines are on the path of a request. Dotted lines happen later.
 |---|---|---|
 | `gateway` | The OpenAI-compatible API, in two processes. The only service that holds provider keys. | Requests fail. If one process stops, the other answers. |
 | `control` | Admin site, `/api/eval/*` hooks, MCP server | Requests keep working, settings cannot be changed |
-| `trace-worker` | Moves traces and usage from Redis to Postgres | Reports are late, nothing is lost while Redis has room |
+| `trace-worker` | Moves traces and usage from Redis to Postgres | Reports are late. Redis keeps about the last 20,000 traces, so a long stop loses the oldest. Usage totals are kept |
 | `eval-worker` | Prompt evals, shadow comparisons, a little demo traffic | Evals wait in the queue |
 | `agent` | Refund agent with four tools | Only the agent stops |
 | `redis` | Limits, budgets, breaker, exact cache, queues | Limits fall back to each process, budgets are not enforced, traces wait in the gateway's memory |
@@ -49,9 +49,9 @@ Read `ChatPipeline.handle()` in [gateway/pipeline.py](gateway/pipeline.py). It i
 4. Read the body and fill in a prompt from the registry, if one is named.
 5. Replace personal data, before anything else sees the text.
 6. Check blocked topics.
-7. Look in the cache.
-8. Reserve the estimated cost.
-9. Order the models by policy.
+7. Choose the route and order the models by policy.
+8. Look in the cache.
+9. Reserve the estimated cost.
 10. Call the first healthy one, with retry and fallback.
 11. If a JSON schema was asked for, check the reply and repair it once.
 12. Replace the reserved estimate with the real cost.
@@ -114,8 +114,9 @@ provider's own token count. A reservation expires after 120 seconds, so a crashe
 
 Money is stored as whole numbers (one billionth of a rupee). Decimals like 0.1 are not exact in floating point.
 
-**Trade-off:** a team can pass its budget by a small amount, at most the cost of the last call. If less budget is left than the
-estimate, we hold what is left and allow the call. The other choice, refusing a team that still has money, is harder to
+**Trade-off:** a team can pass its budget by a small amount. If less budget is left than the estimate, we hold what is left and
+allow the call. The estimate also covers only one answer from the first model. A topic check, a JSON repair or a fallback to a
+model with a higher price is added when it is counted, so it can go over too. The other choice, refusing a team that still has money, is harder to
 explain to that team. `max_tokens` is limited to 32,000, so that last call cannot be endless.
 
 ### How the cache avoids wrong answers
@@ -126,7 +127,7 @@ candidate must then pass these checks ([gateway/cache.py](gateway/cache.py)):
 
 1. **Same surroundings.** Team, prompt version, earlier messages, settings, and the policy or model name must be identical.
    Two routes with the same policy share answers, because they would ask the same model.
-2. **Same words in the same order:** served at once. "Please" and "the" do not count as words.
+2. **Same words in the same order:** served at once. "Please" and "the" do not count as words, but "a" does: vitamin A is not vitamin.
 3. **Different numbers, signs or negations:** refused at once. 5 days is not 50 days, -40 is not 40, "allergic" is not
    "not allergic".
 4. **Only a new order, or a turned direction:** refused at once. "10 USD to INR" is not "10 INR to USD", and Pune to Goa is
@@ -177,7 +178,7 @@ Going back is the same action with the older number.
 
 **The very next request uses the change.** Gateways keep copies of settings, so a change must reach them. Every change in the
 admin site raises one number in Redis, and every request reads that number in the trip it already makes for its limits. If it
-has moved, the gateway forgets its copies. The copies are also stored under that number, so a slow gateway that writes an old copy
+has moved, the gateway forgets its copies, and only then decides about limits and budgets. The copies are also stored under that number, so a slow gateway that writes an old copy
 back late does no harm. The first version deleted the copies instead, which left a gap of two seconds, and in a rare race five
 minutes.
 

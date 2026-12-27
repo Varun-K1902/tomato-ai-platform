@@ -30,7 +30,8 @@ NUMBER_WORDS = set("zero one two three four five six seven eight nine ten eleven
                    "thousand lakh crore first second third fourth fifth last half double twice once एक दो तीन चार पांच "
                    "छह सात आठ नौ दस पहला दूसरा तीसरा".split())
 # Words that never change an answer. Keep this list tiny: "when" and "where", or "from" and "to", do change it.
-POLITE = set("a an the please kindly just hi hello hey thanks कृपया".split())
+# "a" is not here, because "vitamin A" is not "vitamin".
+POLITE = set("an the please kindly just hi hello hey thanks कृपया".split())
 DIRECTION = set("from to into than vs versus before after over under से को".split())
 # "10 / 2" and "10/2" are the same sum
 SPACE_IN_SUMS = re.compile(r"(?<=\d)\s*([-+*/^=<>×÷])\s*(?=\d)")

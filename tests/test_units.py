@@ -4,7 +4,7 @@ import pytest
 from gateway.cache import compare_questions, is_cacheable
 from gateway.guardrails import as_conversation, check_json, shorten, split_text
 from gateway.limits import Spend
-from gateway.pipeline import almost_out_of_budget, pick_variant
+from gateway.pipeline import YES_OR_NO, almost_out_of_budget, pick_variant
 from gateway.providers import clean_usage, reply_seconds
 from gateway.request_body import render
 from gateway.streaming import StreamCleaner
@@ -54,10 +54,19 @@ def test_same_value_gets_same_label():
     ("What is x - y?", "What is x / y?", "unsure"), ("Explain Windows", "Explain window", "unsure"),
     ("When was Mahatma Gandhi born?", "Where was Mahatma Gandhi born?", "unsure"),
     ("What is machine learning?", "Explain machine learning", "unsure"),
+    ("Explain vitamin A", "Explain vitamin", "unsure"),
     ("What is the capital of France?", "Please, what is capital of France", "same"),
     ("क्या रिफंड मिलेगा", "क्या रिफंड नहीं मिलेगा", "different")])
 def test_look_alike_questions(first, second, verdict):
     assert compare_questions(first, second) == verdict == compare_questions(second, first)
+
+
+@pytest.mark.parametrize("reply, verdict", [
+    ("YES", "yes"), ("no.", "no"), (" **No**, it is not", "no"), ("not sure", None), ("nothing", None), ("yesterday", None),
+    ("I think yes", None), ("", None)])
+def test_only_a_whole_word_is_a_verdict(reply, verdict):
+    found = YES_OR_NO.match(reply)
+    assert (found.group(1).lower() if found else None) == verdict
 
 
 @pytest.mark.parametrize("body, has_pii, expected", [

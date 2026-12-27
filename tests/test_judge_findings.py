@@ -143,6 +143,30 @@ def test_changes_are_used_by_the_very_next_request():
     assert chat(team["api_key"]).status_code == 401
 
 
+def test_new_limits_are_used_by_the_very_next_request():
+    client = admin()
+    team = client.post("/admin/api/teams", json={"name": f"limits {time.time_ns()}"}).json()
+    key_id = next(t for t in client.get("/admin/api/teams").json() if t["id"] == team["id"])["keys"][0]["id"]
+
+    def codes_after(path: str, change: dict, requests: int) -> list[int]:
+        assert client.put(f"/admin/api/{path}", json=change).status_code == 200
+        return [chat(team["api_key"], f"{change} {number}").status_code for number in range(requests)]
+
+    for _ in range(4):  # both gateway processes should know the old settings
+        chat(team["api_key"])
+    assert codes_after(f"keys/{key_id}", {"rpm": 4, "active": True}, 1) == [429]     # lower
+    assert codes_after(f"keys/{key_id}", {"rpm": 6, "active": True}, 3) == [200, 200, 429]  # exactly two more
+    assert codes_after(f"keys/{key_id}", {"rpm": 100, "active": True}, 1) == [200]
+    assert codes_after(f"teams/{team['id']}", {"token_budget": 1}, 1) == [429]
+    assert codes_after(f"teams/{team['id']}", {"token_budget": 1_000_000}, 1) == [200]
+
+
+def test_empty_schema_still_means_json():
+    schema = {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}
+    reply = chat(new_key(), response_format=schema, headers={"X-Tomato-Chaos": "invalid-json"})
+    assert json.loads(text_of(reply)) and trace_of(admin(), reply)["repaired"]
+
+
 def test_json_cut_off_by_max_tokens_says_so():
     schema = {"type": "json_schema", "json_schema": {"name": "x", "schema": {
         "type": "object", "properties": {"city": {"type": "string"}}}}}
