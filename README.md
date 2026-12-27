@@ -3,7 +3,7 @@
 **Live:** https://tomato-gateway-ai.duckdns.org (refund agent: [/agent](https://tomato-gateway-ai.duckdns.org/agent))
 
 One OpenAI-compatible address for all of Tomato's teams. It chooses the model, survives a provider outage, enforces budgets in
-rupees, hides personal data, reuses safe answers, and records every request. A refund agent runs on it as proof.
+rupees, hides personal data, reuses safe answers, and records every request that has a valid key. A refund agent runs on it as proof.
 
 How it works and why: [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -34,7 +34,8 @@ server, set `SITE_ADDRESS` to your domain and open ports 80 and 443. HTTPS is th
 | MCP server (read-only) | header `Authorization: Bearer tomato-mcp-readonly` |
 | API key | `curl -X POST <address>/api/eval/team` returns a new team's key |
 
-These are public on purpose. A reviewer can use every page, but cannot change the platform's own teams.
+These are public on purpose. A reviewer can use every page and create teams, routes, prompts and evals. Only the admin can change
+what other visitors depend on: the platform's own teams and routes, teams from the test hook, and the refund agent's live prompt.
 
 ## Try it
 
@@ -53,7 +54,8 @@ curl -i $URL/v1/chat/completions -H "Authorization: Bearer $KEY" -H "Content-Typ
      -d '{"model": "auto", "messages": [{"role": "user", "content": "What is an idli?"}]}'
 ```
 
-Any OpenAI SDK works: set `base_url` to `<address>/v1`.
+Any OpenAI SDK works: set `base_url` to `<address>/v1`. `GET /v1/usage` shows what the team has spent, and `POST /v1/feedback`
+with `{"trace_id": "...", "score": 1}` (or `-1`) adds a thumbs up or down to the A/B report.
 
 | Response header | Meaning |
 |---|---|
@@ -68,11 +70,13 @@ Any OpenAI SDK works: set `base_url` to `<address>/v1`.
 | `"model"` | A route (`support-chat`, `bulk-summaries`, `careful-answers`), a model name, or anything else for the team's policy |
 | `"prompt": {"name", "variables", "version"}` | Use a prompt from the registry. Without a version, the live one is used. |
 | `X-Tomato-Cache: off` | Do not use the cache for this request |
+| `X-Tomato-Session-Id` | Groups the traces of one chat |
+| `"user"` | Decides the side of an A/B test, so one person always sees the same model |
 | `X-Tomato-Chaos: invalid-json` | Damage the first JSON reply, to see the repair work |
 
 ## Feature status
 
-All of these are built. 190 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
+All of these are built. 259 tests cover them with fake providers. The 21 checks of `scripts/verify_live.py` also pass with real
 providers on the live link (Cloudflare, Gemini and Groq, 27 December 2026).
 
 | | Feature | Where to see it |
@@ -106,20 +110,22 @@ trend, and too few to be sure of its size: an earlier run gave v2 100% on both m
 
 ## Load test
 
-50 streams at the same time, 400 requests in each scenario. The fake provider sends its first word after 400 ms and one more
-every 30 ms. Overhead is the total time minus the time spent waiting for the provider.
+50 streams at the same time, 500 requests in each scenario, two runs in a row. The fake provider sends its first word after 300 to
+500 ms and one more every 30 ms. Overhead is the total time minus the time spent waiting for the provider. The target is a p95
+under 50 ms.
 
-| Scenario | Overhead p95 | Errors |
-|---|---|---|
-| Cache off | 14.0 ms | 0 |
-| Cache on, every question new | 39.7 ms | 0 |
-| Cache on and blocked topics | 55.4 ms | 0 |
+| Scenario | Overhead p95, run 1 | Run 2 | Errors |
+|---|---|---|---|
+| Cache off | 24.6 ms | 22.4 ms | 0 |
+| Cache on, every question new | 42.6 ms | 53.1 ms | 0 |
+| Cache on and blocked topics | 66.1 ms | 92.7 ms | 0 |
 
-Measured on a laptop (Ryzen 5 4600H, power-saving mode, Docker Desktop). The target is under 50 ms. The last scenario misses
-it here: a blocked topic is a safety rule, so the gateway always waits for that check. Results on this laptop vary between runs.
-The run just before this one, right after a restart, gave 18.0, 68.2 and 172.2 ms.
+Measured on a laptop (Ryzen 5 4600H, power-saving mode, Docker Desktop) that also runs the fake provider, the test client and all
+other services. Gateway time itself is on target, and the cache is close to it. Blocked topics miss it: they are a safety rule, so
+the gateway waits for that check, and part of the added time is the extra call to a model.
 
-The first version was at 264 ms with the cache off, tested with a faster fake provider. What helped most is in the git history.
+What helped most, measured before and after: the first version was at 264 ms with the cache off. Running the gateway as two
+processes lowered the three scenarios from 51, 90 and 262 ms to 32, 49 and 68 ms. The other steps are in the git history.
 
 ```bash
 docker compose -p tomato-test -f docker-compose.test.yml up -d --build
@@ -130,7 +136,7 @@ docker run --rm --network tomato-test_default -v "$PWD:/app:ro" tomato-platform 
 
 ```bash
 docker compose -p tomato-test -f docker-compose.test.yml up -d --build
-sh scripts/run_tests.sh                               # 190 tests, about a minute
+sh scripts/run_tests.sh                               # 259 tests, about a minute
 python -m scripts.verify_live https://your-address    # checks every point of the brief on a live address
 ```
 
@@ -156,7 +162,8 @@ This project was built with Claude Code (Claude Opus 5.6), which wrote most of t
 |---|---|---|
 | Plan | Compared designs, tools and free providers | A second AI reviewer found 12 problems in the plan, all handled before coding |
 | Cache | First idea was a similarity threshold | A measurement showed that opposite questions score 0.99, so the design changed |
-| Code | Wrote the services | 190 tests with fake providers, 21 checks with real ones |
+| Code | Wrote the services | 259 tests with fake providers, 21 checks with real ones |
+| Attack | One AI agent reviewed the code, another used the platform as a strict judge | Each listed 15 problems. The fixes are in the history, and `tests/test_judge_findings.py` and `tests/test_hostile_input.py` guard them |
 | Admin site | A separate AI agent wrote the pages | Reviewed for unsafe HTML, used in a real browser |
 | Speed | Found and fixed slow spots | Load test before and after each change |
 
@@ -170,3 +177,7 @@ Mistakes the AI made, and what found them:
   first call to the real model.
 - The cache never kept answers that were cut off by `max_tokens`, so short limits made it useless. Found with real providers.
 - A slow topic check blocked a harmless question. Found with real providers. Now a second provider is asked.
+- One 12 MB message froze the gateway for everyone. Found by the AI judge.
+- Half an emoji in one message stopped all traces. Found by the AI judge.
+- The cache served "Pune to Goa" for "Goa to Pune". Found by the AI code reviewer.
+- After a setting was changed, one request in a busy gateway could still use the old one. Found by a test written for the fix.

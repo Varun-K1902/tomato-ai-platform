@@ -35,9 +35,9 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
 
-  gateway:            # the hot path
+  gateway:            # the hot path, in two processes. What they must agree on is in Redis.
     <<: *app
-    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --no-access-log
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --no-access-log --workers 2
     environment:
       <<: *app-env
       PLATFORM_DAILY_CAP_INR: ${PLATFORM_DAILY_CAP_INR}
