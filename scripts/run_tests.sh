@@ -9,7 +9,7 @@ run() {
   code=$?; echo "$1: $(tail -1 "${TMPDIR:-/tmp}/$1.log")"; return $code
 }
 failed=0; jobs=""
-for file in test_units test_load_rules test_api test_routing test_limits test_cache test_guardrails test_platform; do
+for file in test_units test_hostile_input test_load_rules test_api test_routing test_limits test_cache test_guardrails test_platform; do
   run "$file" & jobs="$jobs $!"
 done
 for job in $jobs; do wait "$job" || failed=1; done

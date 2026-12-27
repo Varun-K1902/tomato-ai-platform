@@ -30,7 +30,7 @@ class ProviderError(Exception):
 
 
 ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
-               404: "not_found_error", 429: "rate_limit_error"}
+               404: "not_found_error", 413: "invalid_request_error", 429: "rate_limit_error"}
 
 
 def error_body(error: GatewayError) -> dict:

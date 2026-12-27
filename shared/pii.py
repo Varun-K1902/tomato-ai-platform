@@ -7,8 +7,10 @@ import re
 # Hindi digits become 0-9 one for one, so positions in the text stay the same.
 HINDI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
+# Every pattern has a fixed longest length. Without the 64 (the longest name an address may have), a long text without
+# any "@" would be read again from every letter, and one request could freeze the gateway.
 PATTERNS = [
-    ("EMAIL", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
+    ("EMAIL", re.compile(r"[A-Za-z0-9._%+\-]{1,64}+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}\d{4}[A-Za-z](?![A-Za-z0-9])")),
     # Numbers with a country code: +91 98765 43210, 919876543210, +1 415 555 2671
     ("PHONE", re.compile(r"(?<!\d)(?:\+\d[\d \-()]{7,16}\d|91[6-9]\d{9})(?!\d)")),

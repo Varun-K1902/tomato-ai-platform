@@ -1,4 +1,5 @@
 """The gateway's web server. All the logic is in pipeline.py."""
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -17,6 +18,7 @@ from gateway.load import CountOpenRequests, Load
 from gateway.pipeline import ChatPipeline
 from gateway.providers import ProviderClient
 from gateway.router import Router
+from gateway.watchdog import exit_if_frozen
 from shared.money import nano_to_rupees
 from shared.stores import connect_postgres, connect_redis
 
@@ -37,7 +39,9 @@ async def lifespan(app: FastAPI):
     app.state.pipeline = ChatPipeline(
         app.state.config, Limits(redis_client, postgres), router,
         SemanticCache(postgres, redis_client, embedder), TopicPolicy(embedder), background)
+    watchdog = asyncio.create_task(exit_if_frozen())
     yield
+    watchdog.cancel()
     await background.close()
     await client.close()
     await redis_client.aclose()

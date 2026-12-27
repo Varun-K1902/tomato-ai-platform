@@ -4,6 +4,8 @@ import re
 
 import jsonschema
 import numpy as np
+import referencing
+import regex
 
 from gateway.embeddings import Embedder
 from gateway.errors import GatewayError
@@ -14,6 +16,7 @@ MAYBE_RELATED = 0.08
 PIECE_CHARS = 400          # long messages are checked in pieces, so a topic cannot hide at the end
 MAX_PIECES = 12
 ERROR_LIMIT = 400
+PATTERN_SECONDS = 0.1
 
 
 class TopicPolicy:
@@ -60,6 +63,11 @@ def split_text(text: str) -> list[str]:
     return [piece for piece in pieces if piece.strip()]
 
 
+def bad_schema() -> GatewayError:
+    return GatewayError(400, "invalid_schema", "response_format.json_schema.schema is not a valid schema. "
+                                               "References must start with '#', and patternProperties is not supported.")
+
+
 def wanted_schema(body: dict) -> dict | None:
     """The JSON schema a caller asked for. Plain JSON mode is treated as 'any object'."""
     response_format = body.get("response_format") or {}
@@ -70,19 +78,59 @@ def wanted_schema(body: dict) -> dict | None:
     schema = (response_format.get("json_schema") or {}).get("schema")
     try:
         jsonschema.validators.validator_for(schema).check_schema(schema)
-    except (jsonschema.SchemaError, TypeError, AttributeError) as error:
-        raise GatewayError(400, "invalid_schema", "response_format.json_schema.schema is not a valid schema.") from error
+        _refuse_unsafe_parts(schema)
+    except (jsonschema.SchemaError, TypeError, AttributeError, ValueError, regex.error, RecursionError) as error:
+        raise bad_schema() from error
     return schema
+
+
+def _refuse_unsafe_parts(part) -> None:
+    """The schema comes from the caller, so it may not make us open web addresses or run endless patterns."""
+    if isinstance(part, list):
+        for item in part:
+            _refuse_unsafe_parts(item)
+    if not isinstance(part, dict):
+        return
+    for name in ("$ref", "$dynamicRef"):
+        if isinstance(part.get(name), str) and not part[name].startswith("#"):
+            raise ValueError(name)
+    if "patternProperties" in part:
+        raise ValueError("patternProperties")
+    if isinstance(part.get("pattern"), str):
+        regex.compile(part["pattern"])
+    for item in part.values():
+        _refuse_unsafe_parts(item)
+
+
+def _check_pattern(_, pattern: str, value, __):
+    """jsonschema's own check for "pattern" has no time limit."""
+    if isinstance(value, str) and not regex.search(pattern, value, timeout=PATTERN_SECONDS):
+        yield jsonschema.ValidationError(f"{value[:100]!r} does not match {pattern!r}")
+
+
+def _validator(schema: dict):
+    default = jsonschema.validators.validator_for(schema)
+    # The empty registry knows no other documents and never downloads one.
+    return jsonschema.validators.extend(default, {"pattern": _check_pattern})(schema, registry=referencing.Registry())
 
 
 def check_json(text: str, schema: dict) -> tuple[str, str | None]:
     """Return (clean JSON text, problem). The problem is None when the text is valid."""
-    text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text or "")
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.removeprefix("```").removeprefix("json")
+    text = text.removesuffix("```").strip()
     try:
-        jsonschema.validate(json.loads(text), schema)
-    except ValueError as error:
+        value = json.loads(text)
+    except (ValueError, RecursionError) as error:
         return text, f"it is not valid JSON ({error})"[:ERROR_LIMIT]
-    except jsonschema.ValidationError as error:
+    try:
+        error = jsonschema.exceptions.best_match(_validator(schema).iter_errors(value))
+    except (referencing.exceptions.Unresolvable, RecursionError) as problem:
+        raise bad_schema() from problem
+    except TimeoutError:
+        return text, "a pattern in the schema took too long to check"
+    if error:
         place = "/".join(str(part) for part in error.absolute_path) or "the top level"
         return text, f"at {place}: {error.message}"[:ERROR_LIMIT]
     return text, None

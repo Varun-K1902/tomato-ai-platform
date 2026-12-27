@@ -29,6 +29,7 @@ log = logging.getLogger("gateway.pipeline")
 CHECK_SECONDS = 1.5          # longest wait for one small model's yes or no
 TOPIC_CHECK_PROVIDERS = 3    # a wrongly blocked question is bad, so a slow check moves on to another provider
 CHECK_TOKENS = 32
+MAX_BODY_BYTES = 1_000_000   # about 250,000 tokens, more than our models can read
 TRACE_REQUEST_CHARS = 8000
 TRACE_RESPONSE_CHARS = 4000
 
@@ -108,9 +109,12 @@ class ChatPipeline:
         return record
 
     async def _read_body(self, request: Request, record: RequestRecord) -> dict:
+        size = request.headers.get("content-length", "0")
+        if not size.isdigit() or int(size) > MAX_BODY_BYTES or len(await request.body()) > MAX_BODY_BYTES:
+            raise GatewayError(413, "request_too_large", f"The request body may have at most {MAX_BODY_BYTES:,} bytes.")
         try:
             body = await request.json()
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:  # RecursionError: thousands of brackets inside each other
             raise GatewayError(400, "invalid_json", "The request body is not valid JSON.") from error
         if not isinstance(body, dict):
             raise GatewayError(400, "invalid_json", "The request body must be a JSON object.")
