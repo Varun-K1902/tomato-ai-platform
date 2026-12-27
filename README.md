@@ -121,8 +121,8 @@ under 50 ms.
 | Cache on and blocked topics | 66.1 ms | 92.7 ms | 0 |
 
 Measured on a laptop (Ryzen 5 4600H, power-saving mode, Docker Desktop) that also runs the fake provider, the test client and all
-other services. Gateway time itself is on target, and the cache is close to it. Blocked topics miss it: they are a safety rule, so
-the gateway waits for that check, and part of the added time is the extra call to a model.
+other services. The gateway alone is on target, and with the cache it is close. Blocked topics miss it here: they are a safety rule,
+so the gateway never skips that check, and it means an embedding and a second model call for each request.
 
 What helped most, measured before and after: the first version was at 264 ms with the cache off. Running the gateway as two
 processes lowered the three scenarios from 51, 90 and 262 ms to 32, 49 and 68 ms. The other steps are in the git history.
