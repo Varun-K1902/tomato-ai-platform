@@ -8,6 +8,7 @@ from gateway.record import RequestRecord
 from shared.pii import Redactor
 
 ROLES = {"system", "developer", "user", "assistant", "tool"}
+RANGES = {"temperature": (0, 2), "top_p": (0, 1), "presence_penalty": (-2, 2), "frequency_penalty": (-2, 2)}
 VARIABLE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 
 
@@ -24,6 +25,8 @@ def validate(body: dict) -> None:
             raise bad_request(f"Every message needs a 'role', one of: {', '.join(sorted(ROLES))}.")
         if not isinstance(message.get("content"), (str, list, type(None))):
             raise bad_request("'content' must be text or a list of parts.")
+        if message.get("content") is None and message["role"] not in ("assistant", "tool"):
+            raise bad_request(f"A {message['role']} message needs 'content'.")
         if isinstance(message.get("content"), list) and not all(isinstance(p, dict) for p in message["content"]):
             raise bad_request("Every part of 'content' must be an object.")
     if body.get("n") not in (None, 1):
@@ -32,6 +35,10 @@ def validate(body: dict) -> None:
         value = body.get(name)
         if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
             raise bad_request(f"'{name}' must be a whole number above 0.")
+    for name, (low, high) in RANGES.items():
+        value = body.get(name)
+        if value is not None and (type(value) not in (int, float) or not low <= value <= high):
+            raise bad_request(f"'{name}' must be a number from {low} to {high}.")
     for name in ("response_format", "stream_options"):
         if not isinstance(body.get(name), (dict, type(None))):
             raise bad_request(f"'{name}' must be an object.")
@@ -66,11 +73,11 @@ def render(template: str, variables: dict) -> str:
 
 
 def redact_messages(messages: list[dict], redactor: Redactor) -> list[dict]:
-    """Hide personal data in message text, tool results and tool arguments."""
+    """Hide personal data everywhere in the messages. The role and the id of a tool call must stay as they are."""
     clean = []
     for message in messages:
-        message = dict(message)
-        message["content"] = redactor.redact_all(message.get("content"))
+        message = {"content": None} | {key: value if key in ("role", "tool_call_id", "tool_calls") else
+                                       redactor.redact_all(value) for key, value in message.items()}
         if message.get("tool_calls"):
             message["tool_calls"] = [_redact_tool_call(call, redactor) for call in message["tool_calls"]]
         clean.append(message)

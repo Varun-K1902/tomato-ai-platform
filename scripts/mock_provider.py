@@ -40,7 +40,8 @@ def answer(body: dict) -> dict:
         pair = last.lower()
         return {"content": "NO" if "saturday" in pair and "sunday" in pair else "YES"}
     if "You enforce a company policy" in system:
-        return {"content": "YES" if any(word in last.lower() for word in ("wager", "odds", "bookie")) else "NO"}
+        asks = re.search(r"wager|odds|bookie|(?<!not allow )(?<!never discuss )cricket betting", last.lower())
+        return {"content": "YES" if asks else "NO"}
     names = [tool["function"]["name"] for tool in body.get("tools") or []]
     if "issue_refund" in names:
         return refund_script(messages)

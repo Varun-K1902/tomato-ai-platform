@@ -66,6 +66,7 @@ class ChatPipeline:
         self.background = background
 
     async def handle(self, request: Request) -> Response:
+        version_before = self.config.version
         try:
             team = await self.check_key(request)                                       # 1
         except GatewayError as error:
@@ -73,7 +74,10 @@ class ChatPipeline:
         record = self._start_record(request, team)
         ticket = None
         try:
-            spent = await self.limits.check(team, record.trace_id)                     # 2 and 3
+            spent, version = await self.limits.check(team, record.trace_id)            # 2 and 3
+            self.config.use_version(version)
+            if self.config.version != version_before:  # a setting was changed, so read this team again
+                record.team = team = await self.check_key(request)
             body = await self._read_body(request, record)                              # 4 and 5
             await self._check_topics(team, body, record)                               # 6
             plan = await self._make_plan(request, team, body, record, spent)
@@ -136,10 +140,9 @@ class ChatPipeline:
         if not team["blocked_topics"]:
             return
 
-        async def is_about(conversation: str, topics: list[str]) -> bool:
+        async def is_about(conversation: str, topics: list[str]) -> bool | None:
             rule = TOPIC_RULE.format(topics="; ".join(topics))
-            answer = await self._ask_yes_no(rule, conversation, record, TOPIC_CHECK_PROVIDERS)
-            return answer is not False  # no clear answer: block, because this is a safety rule
+            return await self._ask_yes_no(rule, conversation, record, TOPIC_CHECK_PROVIDERS)
 
         found = await self.topics.find_blocked(team["blocked_topics"], body["messages"], is_about)
         if found:
@@ -223,11 +226,13 @@ class ChatPipeline:
         if record.chaos and "invalid-json" in record.chaos:
             content = f"Sure! {content[:-1]}"  # our own test switch, to show the repair working
         text, problem = guardrails.check_json(content, plan.schema)
-        if problem:
+        if problem and not was_cut_off(reply):  # a second try would be cut off at the same place
             record.repaired = True
             repair = guardrails.repair_request(plan.body, content, problem)
             _, reply = await self.router.complete(plan.candidates, repair, record)
             text, problem = guardrails.check_json(reply["choices"][0]["message"]["content"], plan.schema)
+        if problem and was_cut_off(reply):
+            raise GatewayError(400, "max_tokens_too_small", "The JSON answer was cut off. Ask with a higher max_tokens.")
         if problem:
             raise GatewayError(502, "schema_validation_failed",
                                f"The model's reply did not match the schema, even after one repair: {problem}")
@@ -342,6 +347,10 @@ class ChatPipeline:
                 "trace_id": record.trace_id, "route": route["name"], "messages": plan.body["messages"],
                 "primary_model": record.model, "candidate_model": route["shadow_model"],
                 "primary_ms": round(record.elapsed_ms()), "primary_cost_nano": record.cost_nano, "primary_text": text})
+
+
+def was_cut_off(reply: dict) -> bool:
+    return reply["choices"][0]["finish_reason"] == "length"
 
 
 def pick_variant(route: dict, person: str) -> str:

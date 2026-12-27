@@ -20,7 +20,9 @@ DEFAULT_MAX_TOKENS = 1024
 MOST_TOKENS = 32_000          # a higher wish is lowered to this, so one call cannot reserve endless budget
 THINKING_HEADROOM = 512       # extra tokens so a "thinking" model still has room for its answer
 CHARS_PER_TOKEN = 4           # rough estimate, used only when a provider sends no token count
-FULL_REPLY_SECONDS = 30
+START_SECONDS = 8             # a full reply gets this long, plus the time the slowest model needs for the wanted length
+SLOWEST_TOKENS_PER_SECOND = 30
+FULL_REPLY_SECONDS = 45
 NEXT_CHUNK_SECONDS = 20
 CONNECT_SECONDS = 3
 CLOSE_SECONDS = 0.5           # a provider should end the connection right after its last word
@@ -75,7 +77,7 @@ class ProviderClient:
     async def complete(self, model: dict, body: dict) -> dict:
         """One full reply, in OpenAI's shape."""
         provider = self.providers[model["provider"]]
-        timeout = aiohttp.ClientTimeout(total=FULL_REPLY_SECONDS, sock_connect=CONNECT_SECONDS)
+        timeout = aiohttp.ClientTimeout(total=reply_seconds(body), sock_connect=CONNECT_SECONDS)
         try:
             async with self.http.post(f"{provider.base_url}/chat/completions", timeout=timeout,
                                       headers=self._headers(provider), json=build_payload(provider, model, body)) as response:
@@ -159,6 +161,11 @@ def build_payload(provider: Provider, model: dict, body: dict) -> dict:
 
 def wanted_tokens(body: dict) -> int:
     return min(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS, MOST_TOKENS)
+
+
+def reply_seconds(body: dict) -> float:
+    """We cannot see a full reply growing. So a short answer gets a short limit, and we leave a stuck provider early."""
+    return min(FULL_REPLY_SECONDS, START_SECONDS + wanted_tokens(body) / SLOWEST_TOKENS_PER_SECOND)
 
 
 def _clean_message(message: dict, provider_name: str) -> dict:

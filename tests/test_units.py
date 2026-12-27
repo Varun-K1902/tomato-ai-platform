@@ -5,7 +5,7 @@ from gateway.cache import compare_questions, is_cacheable
 from gateway.guardrails import as_conversation, check_json, shorten, split_text
 from gateway.limits import Spend
 from gateway.pipeline import almost_out_of_budget, pick_variant
-from gateway.providers import clean_usage
+from gateway.providers import clean_usage, reply_seconds
 from gateway.request_body import render
 from gateway.streaming import StreamCleaner
 from shared.money import nano_to_rupees, rupees_to_nano, token_cost_nano
@@ -18,7 +18,9 @@ from shared.pii import Redactor
     "ABCDE1234F", "abcde1234f", "९८७६५४३२१०", "९८७६५ ४३२१०", "नौ आठ सात छह पांच चार तीन दो एक शून्य",
     "nau aath saat chhe paanch char teen do ek shunya", "98765  43210", "98765\u00a043210", "98765\n43210",
     "98765 \u2013 43210", "asha at example dot com", "asha [at] example.com", "asha(at)example(dot)co", "asha.k@okaxis",
-    "ABCPE 1234 F", "ABCPE-1234-F", "2345  6789  0123", "nine eight seven six five four three two one zero"])
+    "ABCPE 1234 F", "ABCPE-1234-F", "2345  6789  0123", "nine eight seven six five four three two one zero",
+    "00919876543210", "9 8 7 6 5 4 3 2 1 0", "022-24567890", "(0484) 234 5678", "９８７６５４３２１０", "௯௮௭௬௫௪௩௨௧௦",
+    "98765\u200b43210"])
 def test_personal_data_is_hidden(text):
     redactor = Redactor()
     clean = redactor.redact(f"Hello, it is {text}, thanks")
@@ -28,7 +30,8 @@ def test_personal_data_is_hidden(text):
 
 @pytest.mark.parametrize("text", [
     "Order 48213 cost 1500 rupees", "order 4821 a", "Pi is 3.1415926535", "From 2018 to 2022", "TMT-1001",
-    "Add one two three four", "Pay ₹12,345.67 by 27/12/2026", "Version 1.2.3", "Unix time 1766780000"])
+    "Add one two three four", "Pay ₹12,345.67 by 27/12/2026", "Version 1.2.3", "Unix time 1766780000",
+    "Open from 0900 to 2100", "Agent 007 on 01-01-2026"])
 def test_harmless_text_is_left_alone(text):
     assert Redactor().redact(text) == text
 
@@ -116,3 +119,8 @@ def test_ab_split_is_steady_and_fair():
 def test_cache_is_skipped_near_the_limit():
     team = {"budget_nano": 100, "token_budget": None}
     assert almost_out_of_budget(team, Spend(60, 0), (50, 10)) and not almost_out_of_budget(team, Spend(10, 0), (50, 10))
+
+
+@pytest.mark.parametrize("fields, seconds", [({"max_tokens": 30}, 9), ({"max_completion_tokens": 300}, 18), ({}, 42), ({"max_tokens": 9000}, 45)])
+def test_short_answers_get_a_short_time_limit(fields, seconds):
+    assert round(reply_seconds(fields)) == seconds

@@ -83,6 +83,5 @@ def test_ttl_and_threshold_are_settings():
     assert cache_status(team["api_key"], "What is a samosa?") == "miss"  # expired
     strict = {"policy": "cheapest", "cache_threshold": 1.0}
     assert client.put(f"/admin/api/teams/{team['id']}", json=strict).status_code == 200
-    time.sleep(2.2)  # the longest time a gateway keeps old settings
     assert cache_status(team["api_key"], "What is machine learning?") == "miss"
     assert cache_status(team["api_key"], "Explain machine learning") == "miss"  # similar, but not 1.0

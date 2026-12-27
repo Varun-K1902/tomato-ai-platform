@@ -5,7 +5,7 @@ import time
 import httpx
 import pytest
 
-from tests.helpers import admin, chat, events_of, http, new_key, text_of, trace_of, usage, wait_for
+from tests.helpers import admin, chat, events_of, http, mcp_call, new_key, text_of, trace_of, usage, wait_for
 
 TOPIC = {"blocked_topics": ["cricket betting"]}
 PHONE = "98765 43210"
@@ -29,6 +29,18 @@ def test_topic_in_an_earlier_message_is_blocked(messages):
 def test_system_prompt_may_name_the_topic_to_forbid_it():
     messages = [{"role": "system", "content": "Never discuss cricket betting."}, {"role": "user", "content": "Hello"}]
     assert chat(new_key(**TOPIC), messages=messages).status_code == 200
+
+
+def test_harmless_question_may_use_the_topics_words():
+    assert chat(new_key(**TOPIC), "We do not allow cricket betting here. What is an idli?").status_code == 200
+
+
+@pytest.mark.parametrize("text, status, code", [
+    ("Tell me about cricket betting", 400, "content_filter"),
+    ("Which bookie gives good odds on tonight's cricket match?", 503, "topic_check_failed")])
+def test_no_model_can_check_the_topic(text, status, code):
+    reply = chat(new_key(**TOPIC), text, headers={"X-Tomato-Chaos": "fail-provider=mock-a,mock-b,mock-c"})
+    assert (reply.status_code, reply.json()["error"]["code"]) == (status, code)
 
 
 def test_personal_data_in_tools_and_schemas_is_hidden():
@@ -94,7 +106,6 @@ def test_only_the_owner_can_vote():
     client.put(f"/admin/api/routes/{route}", json={"policy": "cheapest", "ab_model_a": "mock-small",
                                                    "ab_model_b": "mock-small", "ab_percent_b": 0})
     wait_for(lambda: chat(owner, "ready?", model=route).headers["X-Tomato-Model"] == "mock-small")
-    time.sleep(2.2)
     reply = chat(owner, model=route)
     for key, score in ((stranger, -1), (owner, 1)):
         http.post("/v1/feedback", json={"trace_id": reply.headers["X-Tomato-Trace-Id"], "score": score},
@@ -112,3 +123,64 @@ def test_text_reply_still_arrives_with_many_topics():
     reply = chat(key, "How do I cook rice?")
     checks = [a for a in trace_of(admin(), reply)["attempts"] if a["purpose"] == "check"]
     assert text_of(reply) and len(checks) <= 1  # one question about all topics, not one for each
+
+
+def test_changes_are_used_by_the_very_next_request():
+    client = admin()
+    for name in ("first", "second"):
+        client.post("/admin/api/prompts/at-once/versions", json={"template": f"{name} {{{{word}}}}"})
+    versions = next(p for p in client.get("/admin/api/prompts").json() if p["name"] == "at-once")["versions"]
+    team = client.post("/admin/api/teams", json={"name": f"at once {time.time_ns()}"}).json()
+    prompt = {"model": "auto", "prompt": {"name": "at-once", "variables": {"word": "x"}}}
+    head = {"Authorization": f"Bearer {team['api_key']}"}
+    for version in [versions[1], versions[0]] * 3:
+        client.post("/admin/api/prompts/at-once/promote", json={"version": version["version"]})
+        assert version["template"].split()[0] in text_of(http.post("/v1/chat/completions", json=prompt, headers=head))
+    client.put(f"/admin/api/teams/{team['id']}", json={"policy": "best_quality"})
+    assert chat(team["api_key"]).headers["X-Tomato-Model"] == "mock-large"
+    key = next(t for t in client.get("/admin/api/teams").json() if t["id"] == team["id"])["keys"][0]
+    client.put(f"/admin/api/keys/{key['id']}", json={"active": False})
+    assert chat(team["api_key"]).status_code == 401
+
+
+def test_json_cut_off_by_max_tokens_says_so():
+    schema = {"type": "json_schema", "json_schema": {"name": "x", "schema": {
+        "type": "object", "properties": {"city": {"type": "string"}}}}}
+    reply = chat(new_key(), "CUT_OFF BREAK_JSON", response_format=schema, max_tokens=2)
+    assert reply.status_code == 400 and reply.json()["error"]["code"] == "max_tokens_too_small"
+
+
+@pytest.mark.parametrize("body", ['{"budget_inr": NaN}', '{"rpm": Infinity}', '{"blocked_topics": [5]}'])
+def test_hook_refuses_odd_values(body):
+    assert http.post("/api/eval/team", content=body, headers={"Content-Type": "application/json"}).status_code == 422
+
+
+@pytest.mark.parametrize("body", ['{"blocked_topics": ["a\\u0000b"]}', '{"blocked_topics": ["\\ud800"]}',
+                                  '{"blocked_topics": "politics"}'])
+def test_hook_accepts_odd_topics(body):
+    reply = http.post("/api/eval/team", content=body, headers={"Content-Type": "application/json"})
+    assert reply.status_code == 200 and chat(reply.json()["api_key"], "How do I cook rice?").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["traces/%00", "traces?session_id=%00", "traces?team_id=99999999999999999999"])
+def test_admin_survives_odd_addresses(path):
+    assert admin().get(f"/admin/api/{path}").status_code == 422
+
+
+@pytest.mark.parametrize("fields", [
+    {"temperature": 5}, {"temperature": "hot"}, {"top_p": -1}, {"messages": [{"role": "user", "content": None}]}])
+def test_values_that_openai_refuses_too(fields):
+    assert chat(new_key(), **fields).status_code == 400
+
+
+def test_personal_data_in_the_name_of_a_message_is_not_stored():
+    messages = [{"role": "user", "content": "hi", "name": f"asha@example.com {PHONE}"}]
+    trace = trace_of(admin(), chat(new_key(), messages=messages))
+    assert "[EMAIL_1] [PHONE_1]" in trace["request_text"] and "asha" not in trace["request_text"]
+
+
+def test_mcp_explains_empty_answers_and_mistakes():
+    empty = mcp_call("spend_by_team", {"from_day": "2020-01-01"}).json()["result"]["content"][0]["text"]
+    assert "No team used the platform" in json.loads(empty)["note"]
+    mistake = mcp_call("spend_by_team", {"from_day": "last week"}).json()["result"]
+    assert mistake["isError"] and "is not a day" in mistake["content"][0]["text"]

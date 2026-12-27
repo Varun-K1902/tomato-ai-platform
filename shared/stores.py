@@ -6,6 +6,9 @@ import redis.asyncio as redis
 
 from shared import settings
 
+# The admin site raises this number after every change, and every request reads it.
+CONFIG_VERSION_KEY = "config:version"
+
 
 async def _use_json(connection: asyncpg.Connection) -> None:
     """Let us pass and receive normal Python objects for JSONB columns."""

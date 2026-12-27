@@ -15,6 +15,7 @@ from gateway.errors import GatewayError
 from shared import settings
 from shared.clock import india_now, india_today
 from shared.money import nano_to_rupees, rupees_to_nano
+from shared.stores import CONFIG_VERSION_KEY
 
 log = logging.getLogger("gateway.limits")
 RESERVATION_SECONDS = 120   # a crashed gateway cannot hold a team's budget for longer than this
@@ -77,8 +78,10 @@ class Limits:
         self.reserve_script = redis_client.register_script(RESERVE_SCRIPT)
         self.local_requests: dict[int, deque] = defaultdict(deque)
 
-    async def check(self, team: dict, request_id: str) -> Spend:
-        """Refuse a key over its request limit or a team with no budget left. Returns this month's spend.
+    async def check(self, team: dict, request_id: str) -> tuple[Spend, int]:
+        """Refuse a key over its request limit or a team with no budget left.
+
+        Returns this month's spend, and the version of the settings, which is read here to save a trip.
 
         Everything is read in one trip to Redis, because every trip adds to every request's waiting time.
         """
@@ -88,11 +91,12 @@ class Limits:
                 await self.rate_limit(keys=[f"rpm:{key_id}"], args=[rpm, request_id], client=pipe)
                 pipe.hmget(self._month_key(team["team_id"]), "cost", "tokens")
                 pipe.get(self._platform_key())
-                (allowed, wait_ms), (cost, tokens), platform_today = await pipe.execute()
+                pipe.get(CONFIG_VERSION_KEY)
+                (allowed, wait_ms), (cost, tokens), platform_today, version = await pipe.execute()
         except redis.RedisError:
             log.error("Redis unavailable, using a limit inside this process only")
             allowed, wait_ms = self._check_rate_locally(key_id, rpm)
-            cost, tokens, platform_today = 0, 0, 0
+            cost, tokens, platform_today, version = 0, 0, 0, 0
         if not allowed:
             wait = max(1, -(-int(float(wait_ms)) // 1000))
             raise GatewayError(429, "rate_limit_exceeded",
@@ -102,7 +106,7 @@ class Limits:
         spend = await self._restore_month(team["team_id"]) if cost is None else Spend(int(cost), int(tokens or 0))
         if self._is_exhausted(team, spend):
             raise self._budget_error(team)
-        return spend
+        return spend, int(version or 0)
 
     def _check_rate_locally(self, key_id: int, rpm: int) -> tuple[bool, float]:
         times, now = self.local_requests[key_id], time.monotonic()

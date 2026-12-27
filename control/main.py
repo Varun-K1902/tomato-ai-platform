@@ -6,12 +6,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path as FilePath
 from typing import Annotated
 
+import asyncpg
 import httpx
 import redis.asyncio as redis
 from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, BeforeValidator, Field, StringConstraints
 
 from control import mcp_tools, queries
 from control.auth import (COOKIE, SESSION_SECONDS, WRONG_PASSWORDS_PER_MINUTE, check_password, current_user,
@@ -19,6 +21,7 @@ from control.auth import (COOKIE, SESSION_SECONDS, WRONG_PASSWORDS_PER_MINUTE, c
 from control.changes import OWN_ROUTES, POLICIES, Changes
 from shared import settings
 from shared.address_limits import count_for_address, limit_by_address
+from shared.clean_text import without_broken_characters
 from shared.clock import india_today
 from shared.money import nano_to_rupees, rupees_to_nano
 from shared.stores import connect_postgres, connect_redis
@@ -56,6 +59,17 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Tomato Control Plane", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+@app.exception_handler(RequestValidationError)
+async def show_bad_input(_: Request, error: RequestValidationError):
+    """FastAPI's own version repeats the input, and a value such as NaN would crash that reply."""
+    return JSONResponse({"detail": [{"loc": part["loc"], "msg": part["msg"]} for part in error.errors()]}, 422)
+
+
+@app.exception_handler(asyncpg.DataError)
+async def show_bad_value(_: Request, __: asyncpg.DataError):
+    return JSONResponse({"detail": "One of the values is too large or has characters that cannot be stored."}, 422)
+
+
 def with_rupees(row) -> dict:
     """Show money in rupees. Column names ending in cost_nano become cost_inr."""
     result = {}
@@ -69,13 +83,18 @@ def with_rupees(row) -> dict:
 
 # ---------- test hooks for the judges (names must stay exactly like this) ----------
 
-Topic = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)]
+Topic = Annotated[str, BeforeValidator(without_broken_characters), StringConstraints(strip_whitespace=True, max_length=100)]
+
+
+def as_list(value):
+    """Some testers send one topic as plain text."""
+    return [value] if isinstance(value, str) else value
 
 
 class HookTeam(BaseModel):
     rpm: int | None = Field(None, ge=0, le=1_000_000)
     budget_inr: float | None = Field(None, ge=0, le=1_000_000)
-    blocked_topics: list[Topic] | None = Field(None, max_length=20)
+    blocked_topics: Annotated[list[Topic] | None, BeforeValidator(as_list)] = Field(None, max_length=20)
 
 
 def require_hooks() -> None:

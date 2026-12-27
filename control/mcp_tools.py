@@ -6,6 +6,7 @@ from datetime import date, timedelta
 
 import asyncpg
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from control import queries
 from shared.clock import india_today
@@ -26,7 +27,10 @@ def use_postgres(pool: asyncpg.Pool) -> None:
 def _day(text: str) -> date:
     """Accept 'today', 'yesterday' or a date such as 2026-12-27."""
     words = {"today": india_today(), "yesterday": india_today() - timedelta(days=1)}
-    return words.get(text.strip().lower()) or date.fromisoformat(text.strip())
+    try:
+        return words.get(text.strip().lower()) or date.fromisoformat(text.strip())
+    except ValueError as error:
+        raise ToolError(f"'{text}' is not a day. Use 'today', 'yesterday' or a date such as {india_today()}.") from error
 
 
 def _hours(hours: int) -> int:
@@ -44,7 +48,8 @@ async def spend_by_team(from_day: str = "yesterday", to_day: str = "", limit: in
     rows = await _postgres.fetch(queries.SPEND_BETWEEN, start, end, max(1, min(limit, MAX_TEAMS)))
     teams = [{"team": row["team"], "spend_inr": round(nano_to_rupees(row["cost_nano"]), 6), "tokens": row["tokens"],
               "requests": row["requests"]} for row in rows]
-    return {"from": start.isoformat(), "to": end.isoformat(), "teams": teams}
+    note = "" if teams else "No team used the platform on these days. Try 'today' or an earlier from_day."
+    return {"from": start.isoformat(), "to": end.isoformat(), "teams": teams, "note": note}
 
 
 @mcp.tool()

@@ -5,7 +5,7 @@ import time
 import httpx
 import pytest
 
-from tests.helpers import BASE_URL, admin, chat, http, new_key, text_of, trace_of, wait_for
+from tests.helpers import BASE_URL, admin, chat, http, mcp_call, new_key, text_of, trace_of, wait_for
 
 
 def test_prompt_goes_live_without_a_deploy():
@@ -103,12 +103,6 @@ def test_refund_rules_hold_against_a_careless_model():
     assert {trace["team"] for trace in traces} == {"Refund Agent"}
 
 
-def mcp_call(name: str, arguments: dict, token: str = "tomato-mcp-readonly") -> httpx.Response:
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
-    return http.post("/mcp", json=body, headers=headers)
-
-
 def test_mcp_answers_who_spent_the_most():
     assert mcp_call("spend_by_team", {}, token="wrong").status_code == 401
     chat(new_key(), "Something to pay for")
@@ -125,7 +119,6 @@ def test_ab_split_and_feedback():
     client.put(f"/admin/api/routes/{route}", json={"policy": "cheapest", "ab_model_a": "mock-small",
                                                    "ab_model_b": "mock-large", "ab_percent_b": 50})
     wait_for(lambda: chat(key, model=route, user="warm-up").headers["X-Tomato-Model"] in ("mock-small", "mock-large"))
-    time.sleep(2.2)
     seen = {user: {chat(key, model=route, user=user).headers["X-Tomato-Model"] for _ in range(2)} for user in "abcdefghij"}
     assert all(len(models) == 1 for models in seen.values()) and len(set.union(*seen.values())) == 2
     reply = chat(key, model=route, user="a")
@@ -139,7 +132,6 @@ def test_ab_split_and_feedback():
 def test_shadow_traffic():
     client, key, route = admin(), new_key(), f"shadow-{time.time_ns()}"
     client.put(f"/admin/api/routes/{route}", json={"policy": "cheapest", "shadow_model": "mock-large", "shadow_percent": 100})
-    time.sleep(2.2)
     assert chat(key, "Compare me", model=route).headers["X-Tomato-Model"] == "mock-small"
     row = wait_for(lambda: next((r for r in client.get("/admin/api/shadow").json()["summary"] if r["route"] == route), None))
     assert row["compared"] == 1 and row["errors"] == 0 and row["candidate_model"] == "mock-large"

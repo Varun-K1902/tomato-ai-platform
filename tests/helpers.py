@@ -47,6 +47,12 @@ def admin(username: str = "admin", password: str = "admin-test") -> httpx.Client
     return client
 
 
+def mcp_call(name: str, arguments: dict, token: str = "tomato-mcp-readonly") -> httpx.Response:
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
+    return http.post("/mcp", json=body, headers=headers)
+
+
 def wait_for(check, seconds: float = 20):
     """Traces arrive a moment later, because they never block a request."""
     end = time.monotonic() + seconds

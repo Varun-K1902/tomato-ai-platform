@@ -1,10 +1,13 @@
-"""Every change a person can make. Each one is written to the audit log and reaches the gateway within seconds."""
+"""Every change a person can make. Each one is written to the audit log and used by the very next request."""
+import time
+
 import asyncpg
 import redis.asyncio as redis
 from fastapi import HTTPException
 
 from db.seed_data import ROUTES
 from shared.keys import hash_key, new_api_key, visible_prefix
+from shared.stores import CONFIG_VERSION_KEY
 
 POLICIES = ("cheapest", "fastest", "best_quality")
 # The "reviewer" login is public, so it may not change what other visitors or the live demo depend on.
@@ -23,6 +26,10 @@ class Changes:
     async def log(self, actor: str, action: str, target: str, details: dict | None = None) -> None:
         await self.postgres.execute("INSERT INTO audit_log (actor, action, target, details) VALUES ($1, $2, $3, $4)",
                                     actor, action, target, details or {})
+
+    async def _tell_gateways(self) -> None:
+        """Make every gateway forget its copies. A time always grows, even if Redis loses its data."""
+        await self.redis.set(CONFIG_VERSION_KEY, time.time_ns())
 
     async def create_team(self, actor: str, name: str, rpm: int, source: str = "admin", **fields) -> tuple[int, str]:
         """Create a team with one key. The key is returned once and never stored."""
@@ -56,7 +63,7 @@ class Changes:
             raise HTTPException(404, "No such key.")
         name = await self._team_name(actor, row["team_id"])
         await self.postgres.execute("UPDATE api_keys SET rpm = $2, active = $3 WHERE id = $1", key_id, rpm, active)
-        await self._forget_team(row["team_id"])
+        await self._tell_gateways()
         await self.log(actor, "change key", name, {"prefix": row["prefix"], "rpm": rpm, "active": active})
 
     async def update_team(self, actor: str, team_id: int, fields: dict) -> None:
@@ -69,7 +76,7 @@ class Changes:
             await self.postgres.execute(f"UPDATE teams SET {changes} WHERE id = $1", team_id, *fields.values())
         except asyncpg.CheckViolationError as error:
             raise HTTPException(400, "One of the values is outside its allowed range.") from error
-        await self._forget_team(team_id)
+        await self._tell_gateways()
         await self.log(actor, "change team", name, fields)
 
     async def _team_name(self, actor: str, team_id: int) -> str:
@@ -80,10 +87,6 @@ class Changes:
             raise HTTPException(403, "Only the admin can change this team, because others use it. "
                                      "Create a new team to try this.")
         return row["name"]
-
-    async def _forget_team(self, team_id: int) -> None:
-        rows = await self.postgres.fetch("SELECT key_hash FROM api_keys WHERE team_id = $1", team_id)
-        await self.redis.delete(*(f"config:key:{row['key_hash']}" for row in rows))
 
     async def update_route(self, actor: str, name: str, fields: dict) -> None:
         if name == "auto" or await self.postgres.fetchval("SELECT 1 FROM models WHERE name = $1", name):
@@ -99,7 +102,7 @@ class Changes:
                 fields["shadow_model"], fields["shadow_percent"])
         except asyncpg.ForeignKeyViolationError as error:
             raise HTTPException(400, "One of the models does not exist.") from error
-        await self.redis.delete("config:routes")
+        await self._tell_gateways()
         await self.log(actor, "change route", name, fields)
 
     async def add_prompt_version(self, actor: str, name: str, template: str) -> int:
@@ -127,5 +130,5 @@ class Changes:
                    ON CONFLICT (prompt_name, label) DO UPDATE SET version = $2, updated_at = now()""", name, version)
         except asyncpg.ForeignKeyViolationError as error:
             raise HTTPException(404, "No such prompt version.") from error
-        await self.redis.delete(f"config:prompt:{name}:production")
+        await self._tell_gateways()
         await self.log(actor, "promote prompt", name, {"from": old, "to": version})

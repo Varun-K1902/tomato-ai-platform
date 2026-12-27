@@ -32,25 +32,28 @@ class TopicPolicy:
     async def find_blocked(self, topics: list[str], messages: list[dict], is_about) -> list[str]:
         """Return the blocked topics this conversation may be about. An empty list means it is allowed.
 
-        1. The user wrote the topic's own words: blocked at once.
-        2. The meaning is far from every topic: allowed at once.
-        3. In between: is_about() asks a small model. If that fails, we block, because this check is a safety rule.
-
-        Other roles are only checked in 2 and 3, because a system prompt may say "never discuss cricket betting".
+        1. No topic's own words are used and the meaning is far from all of them: allowed at once.
+        2. Otherwise is_about() asks a small model, because "office politics at lunch" is harmless.
+        3. No model gave a clear answer: never let it through, because this check is a safety rule.
         """
-        for message in messages:
-            text = text_of(message).lower() if message["role"] == "user" else ""
-            for topic in topics:
-                if re.search(rf"(?<!\w){re.escape(topic.lower())}(?!\w)", text):
-                    return [topic]
+        named = [topic for topic in topics if names_topic(topic, messages)]
+        suspects = named or await self._find_suspects(topics, messages)
+        if not suspects:
+            return []
+        answer = await is_about(as_conversation(messages), suspects)
+        if answer is None and not named:
+            raise GatewayError(503, "topic_check_failed", "No model could check this message against the team's blocked "
+                                                          "topics, so it was not answered. Try again shortly.")
+        return [] if answer is False else suspects
+
+    async def _find_suspects(self, topics: list[str], messages: list[dict]) -> list[str]:
         pieces = shorten([piece for message in messages for piece in split_text(text_of(message))])
         if not pieces:
             return []
         try:
-            suspects = await self._related_topics(topics, pieces)
+            return await self._related_topics(topics, pieces)
         except TimeoutError:
-            suspects = topics  # no time to compare meanings, so the model checks every topic
-        return suspects if suspects and await is_about(as_conversation(messages), suspects) else []
+            return topics  # no time to compare meanings, so the model checks every topic
 
     async def _related_topics(self, topics: list[str], pieces: list[str]) -> list[str]:
         new = [topic for topic in topics if topic not in self.topic_vectors]
@@ -59,6 +62,12 @@ class TopicPolicy:
         scores = np.array(await self.embedder.embed_in_time(pieces)) @ np.array([self.topic_vectors[t] for t in topics]).T
         best = scores.max(axis=0)
         return [topic for score, topic in sorted(zip(best, topics), reverse=True) if score >= MAYBE_RELATED]
+
+
+def names_topic(topic: str, messages: list[dict]) -> bool:
+    """Only the user's messages count, because a system prompt may say "never discuss cricket betting"."""
+    pattern = re.compile(rf"(?<!\w){re.escape(topic.lower())}(?!\w)")
+    return any(message["role"] == "user" and pattern.search(text_of(message).lower()) for message in messages)
 
 
 def text_of(message: dict) -> str:
