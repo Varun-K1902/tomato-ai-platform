@@ -92,12 +92,12 @@ async function copy(input) {
 async function showTeam(view, id, newKey) {
   const team = (await load("teams")).find((one) => one.id === id);
   if (!team) throw new Error("This team is not in the list. Teams made by the test hook are listed for two days.");
-  const locked = ["system", "demo"].includes(team.source) && currentUser() !== "admin";
+  const locked = team.source !== "admin" && currentUser() !== "admin";
   fill(view,
     el("a", { class: "back", href: "#/teams" }, "All teams"),
     heading(team.name, SOURCES[team.source] && badge(SOURCES[team.source])),
     newKey && newKeyCard(newKey),
-    locked && el("p", { class: "problem" }, "Only the admin can change the platform's own teams. Create a new team to try this."),
+    locked && el("p", { class: "problem" }, "Only the admin can change this team, because others use it. Create a new team to try this."),
     card("This month", spendAndBudget(team),
       el("p", {}, el("a", { href: `#/traces?team_id=${team.id}` }, "See the traces of this team"))),
     el("fieldset", { class: "lock", disabled: locked },

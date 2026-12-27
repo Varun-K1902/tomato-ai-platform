@@ -7,13 +7,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import openai
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from agent.conversation import reply_to
 from agent.refunds import RefundDesk
 from shared import settings
+from shared.address_limits import count_for_address, limit_by_address
 from shared.stores import connect_postgres, connect_redis
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -23,6 +24,7 @@ PAGE = Path(__file__).parent / "static" / "index.html"
 CUSTOMERS = {"C-101": "Asha", "C-202": "Ravi"}
 SESSION_SECONDS = 3600
 MAX_MESSAGES = 60
+PER_ADDRESS_PER_HOUR = 200    # this page needs no login, and every message costs money
 
 
 @asynccontextmanager
@@ -48,6 +50,11 @@ class ChatMessage(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
+async def limit_visitor(request: Request) -> None:
+    await limit_by_address(app.state.redis, "agent", request.client.host, PER_ADDRESS_PER_HOUR, 3600)
+    await count_for_address(app.state.redis, "agent", request.client.host, 3600)
+
+
 async def load_session(session_id: str) -> dict:
     saved = await app.state.redis.get(f"agent:{session_id}") if re.fullmatch(r"[0-9a-f]{32}", session_id) else None
     if not saved:
@@ -61,10 +68,11 @@ async def page():
 
 
 @app.post("/agent/api/sessions")
-async def start_session(body: NewSession):
+async def start_session(body: NewSession, request: Request):
     """The demo lets you pick a customer. In a real app this would come from the customer's login."""
     if body.customer_id not in CUSTOMERS:
         raise HTTPException(400, "Unknown customer.")
+    await limit_visitor(request)
     session_id = uuid.uuid4().hex
     desk = RefundDesk(app.state.postgres, session_id, body.customer_id)
     await desk.prepare_orders()
@@ -74,7 +82,8 @@ async def start_session(body: NewSession):
 
 
 @app.post("/agent/api/chat")
-async def chat(body: ChatMessage):
+async def chat(body: ChatMessage, request: Request):
+    await limit_visitor(request)
     session = await load_session(body.session_id)
     if len(session["history"]) > MAX_MESSAGES:
         raise HTTPException(400, "This chat is very long. Please start a new one.")

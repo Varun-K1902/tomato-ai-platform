@@ -23,6 +23,7 @@ WHOLE_REQUEST_SECONDS = 60
 FIRST_CHUNK_SECONDS = 15
 NEARLY_FULL = 0.9             # leave a provider when 90% of its own limit is used
 SMOOTHING = 0.2               # how much one new measurement moves the average latency
+LATENCY_SECONDS = 600
 ESTIMATED_CHARS_PER_TOKEN = 3
 
 
@@ -37,19 +38,21 @@ class Router:
     async def candidates(self, models: dict[str, dict], policy: str, named: str | None, stream: bool) -> list[dict]:
         """All usable models, best first. A model the caller named goes to the front."""
         usable = [model for model in models.values() if model["provider"] in self.client.providers]
+        if not usable:
+            return []
         latency, busy = await self._live_signals(usable, stream)
         order = {
             "cheapest": lambda m: Decimal(m["input_usd"]) + Decimal(m["output_usd"]),
             "fastest": lambda m: latency.get(m["name"], m["typical_latency_ms"]),
             "best_quality": lambda m: -m["quality"],
         }[policy]
-        return sorted(usable, key=lambda m: (m["name"] != named, m["provider"] in busy, m["thinks"], order(m)))
+        return sorted(usable, key=lambda m: (m["name"] != named, m["provider"] in busy, order(m)))
 
     async def _live_signals(self, models: list[dict], stream: bool) -> tuple[dict[str, float], set[str]]:
         providers = sorted({model["provider"] for model in models})
         try:
             async with self.redis.pipeline(transaction=False) as pipe:
-                pipe.hgetall(self._latency_key(stream))
+                pipe.mget([self._latency_key(model["name"], stream) for model in models])
                 for provider in providers:
                     pipe.get(self._minute_key(provider))
                 latency, *counts = await pipe.execute()
@@ -57,7 +60,7 @@ class Router:
             return {}, set()
         busy = {name for name, count in zip(providers, counts)
                 if int(count or 0) >= self.client.providers[name].requests_per_minute * NEARLY_FULL}
-        return {name: float(value) for name, value in latency.items()}, busy
+        return {model["name"]: float(value) for model, value in zip(models, latency) if value}, busy
 
     async def complete(self, candidates: list[dict], body: dict, record: RequestRecord, purpose="answer"):
         """Get one full reply. Returns (model, reply)."""
@@ -92,7 +95,7 @@ class Router:
                 delta = choice.get("delta") or {}
                 if delta.get("content") or delta.get("tool_calls"):
                     return seen
-        raise ProviderError(502, "empty reply")
+        raise ProviderError(502, "empty reply", provider_is_healthy=True)
 
     @staticmethod
     async def _measured(chunks: AsyncIterator[dict], record: RequestRecord) -> AsyncIterator[dict]:
@@ -131,7 +134,7 @@ class Router:
                     result, elapsed = await self._try_once(model, record, purpose, action, chaos)
                 except ProviderError as error:
                     errors.append(error)
-                    if not error.is_callers_mistake:  # a bad request says nothing about the provider's health
+                    if not (error.is_callers_mistake or error.provider_is_healthy):
                         await self.breaker.record(breaker_key, success=False)
                     if attempt + 1 < TRIES_PER_PROVIDER and self._worth_retrying(error):
                         await self._back_off(attempt, record)
@@ -146,6 +149,10 @@ class Router:
                     record.fallback = record.fallback or bool(failed)
                 return model, result
         raise self._all_failed(errors)
+
+    async def report_broken_stream(self, provider: str) -> None:
+        """The first word counted as a success, so a stream that breaks later must be counted separately."""
+        await self.breaker.record(self.breaker.key(provider, None), success=False)
 
     async def _try_once(self, model: dict, record: RequestRecord, purpose: str, action, chaos: bool):
         started, outcome = time.perf_counter(), "stopped before it answered"
@@ -197,18 +204,19 @@ class Router:
             pass  # only used to avoid busy providers, so losing one count is harmless
 
     async def _remember_latency(self, model_name: str, sample_ms: float, stream: bool) -> None:
-        key = self._latency_key(stream)
+        key = self._latency_key(model_name, stream)
         try:
-            old = await self.redis.hget(key, model_name)
+            old = await self.redis.get(key)
             average = sample_ms if old is None else float(old) * (1 - SMOOTHING) + sample_ms * SMOOTHING
-            await self.redis.hset(key, model_name, round(average, 1))
+            # It expires, or a model with one slow answer would get no traffic and so no chance to improve.
+            await self.redis.set(key, round(average, 1), ex=LATENCY_SECONDS)
         except redis.RedisError:
             pass  # routing falls back to the typical latency in the models table
 
     @staticmethod
-    def _latency_key(stream: bool) -> str:
+    def _latency_key(model_name: str, stream: bool) -> str:
         # Time to the first word and time to a full reply are different things, so they are kept apart.
-        return "latency:first_token" if stream else "latency:full_reply"
+        return f"latency:{'first_token' if stream else 'full_reply'}:{model_name}"
 
     @staticmethod
     def _minute_key(provider: str) -> str:

@@ -96,5 +96,7 @@ async def chat(provider: str, request: Request):
         yield chunk({}, "stop")
         yield "data: " + json.dumps({"choices": [], "usage": usage}) + "\n\n"
         yield "data: [DONE]\n\n"
+        if "STAYS_OPEN" in last:
+            await asyncio.sleep(8)
 
     return StreamingResponse(events(), media_type="text/event-stream")

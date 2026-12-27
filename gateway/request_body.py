@@ -1,4 +1,5 @@
 """Checks a request and fills in a registered prompt."""
+import json
 import re
 
 from gateway.config_store import ConfigStore
@@ -78,17 +79,21 @@ def redact_messages(messages: list[dict], redactor: Redactor) -> list[dict]:
 
 def _redact_tool_call(call: dict, redactor: Redactor) -> dict:
     function = call.get("function") or {}
-    return call | {"function": function | {"arguments": redactor.redact_all(function.get("arguments"))}}
+    return call | {"function": function | {"arguments": _redact_arguments(function.get("arguments"), redactor)}}
 
 
-def user_texts(messages: list[dict]) -> list[str]:
-    """The text of every user message, oldest first."""
-    texts = []
-    for message in messages:
-        if message["role"] != "user":
-            continue
-        content = message.get("content") or ""
-        if isinstance(content, list):
-            content = "\n".join(str(part.get("text", "")) for part in content)
-        texts.append(content)
-    return [text for text in texts if text.strip()]
+def _redact_arguments(arguments, redactor: Redactor):
+    """Arguments are JSON inside a text. We change the values inside, so {"phone": 9876543210} stays valid JSON."""
+    def hide_number(digits: str) -> int | str:
+        clean = redactor.redact(digits)
+        return int(digits) if clean == digits else clean
+
+    try:
+        return json.dumps(redactor.redact_all(json.loads(arguments, parse_int=hide_number)), ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return redactor.redact_all(arguments)
+
+
+def redact_tools(body: dict, redactor: Redactor) -> dict:
+    """Descriptions of tools and JSON schemas are text for the model too."""
+    return body | {name: redactor.redact_all(body[name]) for name in ("tools", "response_format") if body.get(name)}

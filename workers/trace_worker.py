@@ -15,6 +15,7 @@ GROUP = "trace-worker"
 USAGE_EVERY_SECONDS = 5
 CLEAN_EVERY_SECONDS = 3600
 KEEP_TRACES_DAYS = 60
+MOST_TRACES = 300_000     # about 1 GB
 # The records themselves are the problem. Trying the same batch again would fail forever.
 # CardinalityViolation: two votes for one reply in the same batch.
 BAD_RECORDS = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, asyncpg.CardinalityViolationError)
@@ -22,7 +23,8 @@ BAD_RECORDS = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, asy
 INSERT_TRACES = "INSERT INTO traces SELECT * FROM jsonb_populate_recordset(NULL::traces, $1) ON CONFLICT DO NOTHING"
 INSERT_FEEDBACK = """
     INSERT INTO feedback (trace_id, team_id, score)
-    SELECT trace_id, team_id, score FROM jsonb_populate_recordset(NULL::feedback, $1)
+    SELECT vote.trace_id, vote.team_id, vote.score FROM jsonb_populate_recordset(NULL::feedback, $1) AS vote
+    JOIN traces ON traces.id = vote.trace_id AND traces.team_id = vote.team_id   -- only for a team's own replies
     ON CONFLICT (trace_id) DO UPDATE SET score = EXCLUDED.score WHERE feedback.team_id = EXCLUDED.team_id"""
 
 
@@ -66,6 +68,9 @@ async def copy_usage(client: redis.Redis, postgres: asyncpg.Pool) -> None:
 async def clean_up(postgres: asyncpg.Pool) -> None:
     await postgres.execute("DELETE FROM cache_entries WHERE expires_at < now()")
     await postgres.execute("DELETE FROM traces WHERE created_at < now() - make_interval(days => $1)", KEEP_TRACES_DAYS)
+    await postgres.execute(
+        "DELETE FROM traces WHERE created_at < (SELECT created_at FROM traces ORDER BY created_at DESC OFFSET $1 LIMIT 1)",
+        MOST_TRACES)
 
 
 async def main() -> None:

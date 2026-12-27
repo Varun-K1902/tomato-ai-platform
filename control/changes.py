@@ -3,9 +3,13 @@ import asyncpg
 import redis.asyncio as redis
 from fastapi import HTTPException
 
+from db.seed_data import ROUTES
 from shared.keys import hash_key, new_api_key, visible_prefix
 
 POLICIES = ("cheapest", "fastest", "best_quality")
+# The "reviewer" login is public, so it may not change what other visitors or the live demo depend on.
+OWN_ROUTES = {name for name, _ in ROUTES}
+OWN_PROMPTS = {"refund-agent"}
 # Settings a person may change on a team. Column names come only from this list, never from the request.
 TEAM_FIELDS = ("policy", "budget_nano", "token_budget", "blocked_topics", "cache_enabled", "cache_threshold",
                "cache_ttl_seconds")
@@ -72,8 +76,9 @@ class Changes:
         row = await self.postgres.fetchrow("SELECT name, source FROM teams WHERE id = $1", team_id)
         if not row:
             raise HTTPException(404, "No such team.")
-        if row["source"] in ("system", "demo") and actor != "admin":
-            raise HTTPException(403, "Only the admin can change the platform's own teams. Create a new team to try this.")
+        if row["source"] != "admin" and actor != "admin":
+            raise HTTPException(403, "Only the admin can change this team, because others use it. "
+                                     "Create a new team to try this.")
         return row["name"]
 
     async def _forget_team(self, team_id: int) -> None:
@@ -81,6 +86,10 @@ class Changes:
         await self.redis.delete(*(f"config:key:{row['key_hash']}" for row in rows))
 
     async def update_route(self, actor: str, name: str, fields: dict) -> None:
+        if name == "auto" or await self.postgres.fetchval("SELECT 1 FROM models WHERE name = $1", name):
+            raise HTTPException(400, "This name is taken: 'auto' and model names cannot be routes.")
+        if name in OWN_ROUTES and actor != "admin":
+            raise HTTPException(403, "Only the admin can change the platform's own routes. Use a new name to try this.")
         try:
             await self.postgres.execute(
                 """INSERT INTO routes (name, policy, ab_model_a, ab_model_b, ab_percent_b, shadow_model, shadow_percent)
@@ -107,6 +116,9 @@ class Changes:
 
     async def promote(self, actor: str, name: str, version: int) -> None:
         """Make a version live. No deploy: the gateway reads the label."""
+        if name in OWN_PROMPTS and actor != "admin":
+            raise HTTPException(403, "Only the admin can change the live prompt of the refund agent. "
+                                     "Try 'refund-classifier' or a new prompt.")
         old = await self.postgres.fetchval(
             "SELECT version FROM prompt_labels WHERE prompt_name = $1 AND label = 'production'", name)
         try:

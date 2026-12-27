@@ -11,7 +11,7 @@ log = logging.getLogger("gateway.background")
 MAX_WAITING = 10_000         # traces kept in memory while Redis is away. More are dropped and counted.
 RETRY_SECONDS = 1
 BATCH = 200
-MAX_STREAM_LENGTH = 200_000  # old records are trimmed so Redis cannot fill up
+MAX_STREAM_LENGTH = 20_000   # old records are trimmed, so waiting traces cannot fill Redis (512 MB)
 
 
 class Background:

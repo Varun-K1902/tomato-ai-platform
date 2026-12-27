@@ -7,16 +7,25 @@ import re
 # Hindi digits become 0-9 one for one, so positions in the text stay the same.
 HINDI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
+# What people put between groups of digits: spaces of any kind, line breaks, dashes, invisible characters
+GAP = r"[\s\-\u2010-\u2014\u200b-\u200d\ufeff]{0,3}"
+
 # Every pattern has a fixed longest length. Without the 64 (the longest name an address may have), a long text without
 # any "@" would be read again from every letter, and one request could freeze the gateway.
 PATTERNS = [
     ("EMAIL", re.compile(r"[A-Za-z0-9._%+\-]{1,64}+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
+    # Written out: "asha [at] example.com" and "asha at example dot com", but not "order at swiggy.com"
+    ("EMAIL", re.compile(r"[A-Za-z0-9._%+\-]{1,64}+(?:\s?[\[(]at[\])]\s?[A-Za-z0-9\-]{1,63}\s?(?:\.|[\[(]dot[\])]|\sdot\s)"
+                         r"|\sat\s[A-Za-z0-9\-]{1,63}\sdot\s)\s?[A-Za-z]{2,}", re.IGNORECASE)),
+    ("UPI", re.compile(r"[A-Za-z0-9._\-]{2,64}+@[A-Za-z]{2,}")),
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}\d{4}[A-Za-z](?![A-Za-z0-9])")),
+    # With gaps we also need capitals and a valid fourth letter, or "order 4821 a" would match
+    ("PAN", re.compile(rf"(?<![A-Za-z0-9])[A-Z]{{3}}[ABCFGHJLPT][A-Z]{GAP}\d{{4}}{GAP}[A-Z](?![A-Za-z0-9])")),
     # Numbers with a country code: +91 98765 43210, 919876543210, +1 415 555 2671
     ("PHONE", re.compile(r"(?<!\d)(?:\+\d[\d \-()]{7,16}\d|91[6-9]\d{9})(?!\d)")),
-    ("AADHAAR", re.compile(r"(?<!\d)(?<!\d[ \-])\d{4}[ \-]?\d{4}[ \-]?\d{4}(?![ \-]?\d)")),
-    # Indian mobile: 10 digits starting 6 to 9, with an optional 0, spaces, dashes, dots or brackets
-    ("PHONE", re.compile(r"(?<!\d)0?\(?[6-9]\d(?:[ \-]?\d){1}\)?(?:[ \-]?\d){7}(?!\d)")),
+    ("AADHAAR", re.compile(rf"(?<!\d)(?<!\d[\s\-])\d{{4}}{GAP}\d{{4}}{GAP}\d{{4}}(?!{GAP}\d)")),
+    # Indian mobile: 10 digits starting 6 to 9, with an optional 0, gaps, dots or brackets
+    ("PHONE", re.compile(rf"(?<!\d)0?\(?[6-9]\d{GAP}\d\)?(?:{GAP}\d){{7}}(?!\d)")),
     ("PHONE", re.compile(r"(?<!\d)[6-9]\d{2}\.\d{3}\.\d{4}(?!\d)|(?<!\d)[6-9]\d{4}\.\d{5}(?!\d)")),
 ]
 

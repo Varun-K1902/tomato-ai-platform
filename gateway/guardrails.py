@@ -16,6 +16,7 @@ from gateway.errors import GatewayError
 MAYBE_RELATED = 0.08
 PIECE_CHARS = 400          # long messages are checked in pieces, so a topic cannot hide at the end
 MAX_PIECES = 12
+CONVERSATION_CHARS = 20_000
 ERROR_LIMIT = 400
 PATTERN_SECONDS = 0.1
 SCHEMA_SECONDS = 0.5       # a tiny schema can point to itself many times and mean years of work
@@ -28,28 +29,28 @@ class TopicPolicy:
         self.embedder = embedder
         self.topic_vectors: dict[str, list[float]] = {}
 
-    async def find_blocked(self, topics: list[str], messages: list[str], is_about) -> str | None:
-        """Return the blocked topic a message is about, or None.
+    async def find_blocked(self, topics: list[str], messages: list[dict], is_about) -> list[str]:
+        """Return the blocked topics this conversation may be about. An empty list means it is allowed.
 
-        1. The topic's own words appear: blocked at once.
+        1. The user wrote the topic's own words: blocked at once.
         2. The meaning is far from every topic: allowed at once.
         3. In between: is_about() asks a small model. If that fails, we block, because this check is a safety rule.
+
+        Other roles are only checked in 2 and 3, because a system prompt may say "never discuss cricket betting".
         """
         for message in messages:
+            text = text_of(message).lower() if message["role"] == "user" else ""
             for topic in topics:
-                if re.search(rf"(?<!\w){re.escape(topic.lower())}(?!\w)", message.lower()):
-                    return topic
-        pieces = split_text(messages[-1]) if messages else []
+                if re.search(rf"(?<!\w){re.escape(topic.lower())}(?!\w)", text):
+                    return [topic]
+        pieces = shorten([piece for message in messages for piece in split_text(text_of(message))])
         if not pieces:
-            return None
+            return []
         try:
             suspects = await self._related_topics(topics, pieces)
         except TimeoutError:
             suspects = topics  # no time to compare meanings, so the model checks every topic
-        for topic in suspects:
-            if await is_about(messages[-1], topic):
-                return topic
-        return None
+        return suspects if suspects and await is_about(as_conversation(messages), suspects) else []
 
     async def _related_topics(self, topics: list[str], pieces: list[str]) -> list[str]:
         new = [topic for topic in topics if topic not in self.topic_vectors]
@@ -60,11 +61,27 @@ class TopicPolicy:
         return [topic for score, topic in sorted(zip(best, topics), reverse=True) if score >= MAYBE_RELATED]
 
 
+def text_of(message: dict) -> str:
+    content = message.get("content") or ""
+    if isinstance(content, list):
+        content = "\n".join(str(part.get("text", "")) for part in content)
+    return content
+
+
 def split_text(text: str) -> list[str]:
     pieces = [text[i:i + PIECE_CHARS] for i in range(0, len(text), PIECE_CHARS)]
-    if len(pieces) > MAX_PIECES:  # keep both ends of a very long text
-        pieces = pieces[:MAX_PIECES // 2] + pieces[-MAX_PIECES // 2:]
     return [piece for piece in pieces if piece.strip()]
+
+
+def shorten(pieces: list[str]) -> list[str]:
+    """Keep both ends of a very long conversation."""
+    return pieces if len(pieces) <= MAX_PIECES else pieces[:MAX_PIECES // 2] + pieces[-MAX_PIECES // 2:]
+
+
+def as_conversation(messages: list[dict]) -> str:
+    text = "\n".join(f"{message['role']}: {text_of(message)}" for message in messages)
+    half = CONVERSATION_CHARS // 2
+    return text if len(text) <= CONVERSATION_CHARS else f"{text[:half]}\n...\n{text[-half:]}"
 
 
 def bad_schema() -> GatewayError:
@@ -84,10 +101,14 @@ def wanted_schema(body: dict) -> dict | None:
         raise GatewayError(400, "invalid_schema", f"The JSON schema may have at most {MAX_SCHEMA_CHARS:,} characters.")
     try:
         jsonschema.validators.validator_for(schema).check_schema(schema)
-        _refuse_unsafe_parts(schema)
+        _refuse_unsafe_parts(_without_dialect(schema))
     except (jsonschema.SchemaError, TypeError, AttributeError, ValueError, regex.error, RecursionError) as error:
         raise bad_schema() from error
     return schema
+
+
+def _without_dialect(schema: dict) -> dict:
+    return {key: value for key, value in schema.items() if key != "$schema"}
 
 
 def _refuse_unsafe_parts(part) -> None:
@@ -97,6 +118,8 @@ def _refuse_unsafe_parts(part) -> None:
             _refuse_unsafe_parts(item)
     if not isinstance(part, dict):
         return
+    if isinstance(part.get("$schema"), str):  # it would switch to other checks, without our time limit
+        raise ValueError("$schema")
     for name in ("$ref", "$dynamicRef"):
         if isinstance(part.get(name), str) and not part[name].startswith("#"):
             raise ValueError(name)
@@ -128,7 +151,7 @@ def _validator(schema: dict):
     default = jsonschema.validators.validator_for(schema)
     checks = {name: with_time_limit(check) for name, check in (default.VALIDATORS | {"pattern": _check_pattern}).items()}
     # The empty registry knows no other documents and never downloads one.
-    return jsonschema.validators.extend(default, checks)(schema, registry=referencing.Registry())
+    return jsonschema.validators.extend(default, checks)(_without_dialect(schema), registry=referencing.Registry())
 
 
 def check_json(text: str, schema: dict) -> tuple[str, str | None]:

@@ -48,13 +48,13 @@ async def test_busy_gateway_starts_one_embedding_at_a_time():
 async def test_busy_gateway_still_checks_every_blocked_topic():
     asked = []
 
-    async def is_about(message: str, topic: str) -> bool:
-        asked.append(topic)
-        return topic == "politics"
+    async def is_about(conversation: str, topics: list[str]) -> bool:
+        asked.append((conversation, topics))
+        return True
 
-    policy = TopicPolicy(SlowEmbedder(open_requests=BUSY_AT + 1))
-    assert await policy.find_blocked(["cricket betting", "politics"], ["who will win the vote"], is_about) == "politics"
-    assert asked == ["cricket betting", "politics"]
+    policy, topics = TopicPolicy(SlowEmbedder(open_requests=BUSY_AT + 1)), ["cricket betting", "politics"]
+    assert await policy.find_blocked(topics, [{"role": "user", "content": "who will win the vote"}], is_about) == topics
+    assert asked == [("user: who will win the vote", topics)]
 
 
 async def test_open_requests_are_counted_even_after_an_error():
@@ -65,7 +65,7 @@ async def test_open_requests_are_counted_even_after_an_error():
         raise ValueError
 
     with pytest.raises(ValueError):
-        await CountOpenRequests(app, load)({}, None, None)
+        await CountOpenRequests(app, load)({"type": "http"}, None, None)
     assert seen == [1] and load.open_requests == 0
 
 

@@ -34,3 +34,19 @@ def test_live_breaker_opens_then_closes():
     assert chat(key, "Recovered", model="mock-medium").headers["X-Tomato-Provider"] == "mock-b"  # the test call worked
     state = {p["name"]: p["breaker"] for p in client.get("/admin/api/providers").json()["providers"]}
     assert state["mock-b"] == "closed"
+
+
+def test_streams_that_keep_breaking_open_the_breaker():
+    client, key = admin(), new_key()
+    for number in range(8):
+        chat(key, f"CUT_STREAM {number}", model="mock-large", stream=True)
+    state = {p["name"]: p["breaker"] for p in client.get("/admin/api/providers").json()["providers"]}
+    assert state["mock-c"] == "open"
+
+
+def test_empty_answers_do_not_open_the_breaker():
+    client, key = admin(), new_key()
+    for number in range(8):
+        assert chat(key, f"EMPTY {number}", model="mock-small").headers["X-Tomato-Provider"] != "mock-a"
+    state = {p["name"]: p["breaker"] for p in client.get("/admin/api/providers").json()["providers"]}
+    assert state["mock-a"] == "closed"

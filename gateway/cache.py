@@ -29,11 +29,11 @@ NEGATIONS = set("not no never without non cannot cant dont doesnt didnt isnt are
 NUMBER_WORDS = set("zero one two three four five six seven eight nine ten eleven twelve twenty thirty forty fifty hundred "
                    "thousand lakh crore first second third fourth fifth last half double twice once एक दो तीन चार पांच "
                    "छह सात आठ नौ दस पहला दूसरा तीसरा".split())
-# Words that only shape the question and do not change its answer
-FILLER = set("a an the is are was were be do does did can could would should will may i me my we our you your it its of "
-             "to in on at for from by with and or if that this there what which who whom how when where why tell explain "
-             "describe give show please about mean means meaning kindly just some any get want need know let say "
-             "क्या है हैं का की के को में से मुझे बताओ बताइए कैसे क्यों".split())
+# Words that never change an answer. Keep this list tiny: "when" and "where", or "from" and "to", do change it.
+POLITE = set("a an the please kindly just hi hello hey thanks कृपया".split())
+DIRECTION = set("from to into than vs versus before after over under से को".split())
+# "10 / 2" and "10/2" are the same sum
+SPACE_IN_SUMS = re.compile(r"(?<=\d)\s*([-+*/^=<>×÷])\s*(?=\d)")
 TIME_SENSITIVE = re.compile(
     r"\b(today|tonight|now|current|currently|latest|yesterday|tomorrow|this (week|month|year)|right now|recent|"
     r"live|weather|price of|stock|score|news|aaj|abhi|kal)\b|आज|अभी|कल", re.IGNORECASE)
@@ -65,13 +65,10 @@ def scope_hash(body: dict, route: str, prompt: tuple[str | None, int | None]) ->
 
 
 def words_of(text: str) -> list[str]:
-    cleaned = text.lower().replace("'", "").replace("’", "")
-    return [word for word in re.split(r"[\s.,!?;:\"()\[\]{}।/\-]+", cleaned) if word]
-
-
-def _root(word: str) -> str:
-    """Treat 'refund' and 'refunds' as the same word."""
-    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+    """Signs stay part of a word, because -40 is not 40 and 10/2 is not 10-2."""
+    text = SPACE_IN_SUMS.sub(r"\1", text.lower().replace("'", "").replace("’", ""))
+    words = [word.strip(".,?;:\"()[]{}।") for word in text.split()]
+    return [word for word in words if word and word not in POLITE]
 
 
 def _numbers(words: list[str]) -> list[str]:
@@ -79,7 +76,7 @@ def _numbers(words: list[str]) -> list[str]:
 
 
 def compare_questions(first: str, second: str) -> str:
-    """Return 'same', 'different' or 'unsure'."""
+    """Return 'same', 'different' or 'unsure'. Only the same words in the same order are surely the same."""
     a, b = words_of(first), words_of(second)
     if a == b:
         return "same"
@@ -89,8 +86,10 @@ def compare_questions(first: str, second: str) -> str:
         return "different"      # allergic is not "not allergic"
     if sorted(a) == sorted(b):
         return "different"      # "10 USD to INR" is not "10 INR to USD"
-    meaning_a, meaning_b = ({_root(w) for w in words if w not in FILLER} for words in (a, b))
-    return "same" if meaning_a == meaning_b else "unsure"
+    shared = set(a) & set(b)
+    if shared & DIRECTION and [w for w in a if w in shared] != [w for w in b if w in shared]:
+        return "different"      # "How do I get from Pune to Goa" is not "How can I get from Goa to Pune"
+    return "unsure"
 
 
 class SemanticCache:

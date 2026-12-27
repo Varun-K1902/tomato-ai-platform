@@ -2,6 +2,8 @@
 
 We use aiohttp here because it needs far less processor time per streamed word than httpx.
 """
+import asyncio
+import contextlib
 import json
 import os
 import time
@@ -15,11 +17,13 @@ from shared import settings
 from shared.clean_text import without_broken_characters
 
 DEFAULT_MAX_TOKENS = 1024
+MOST_TOKENS = 32_000          # a higher wish is lowered to this, so one call cannot reserve endless budget
 THINKING_HEADROOM = 512       # extra tokens so a "thinking" model still has room for its answer
 CHARS_PER_TOKEN = 4           # rough estimate, used only when a provider sends no token count
 FULL_REPLY_SECONDS = 30
 NEXT_CHUNK_SECONDS = 20
 CONNECT_SECONDS = 3
+CLOSE_SECONDS = 0.5           # a provider should end the connection right after its last word
 LONGEST_LINE_BYTES = 1024 * 1024  # one streamed line can hold a whole tool call
 ERROR_TEXT_LIMIT = 300
 PASS_THROUGH = ("temperature", "top_p", "stop", "tools", "tool_choice", "seed", "presence_penalty",
@@ -103,16 +107,21 @@ class ProviderClient:
                     data = line[5:].strip()
                     if data == b"[DONE]":
                         finished = True
-                        continue  # read to the very end, so the connection can be used again
+                        with contextlib.suppress(TimeoutError):  # read to the end, so the connection can be used again
+                            async with asyncio.timeout(CLOSE_SECONDS):
+                                await response.content.read()
+                        return
                     chunk = json.loads(data)
                     if chunk.get("error"):
                         raise ProviderError(502, f"failed mid-stream: {str(chunk['error'])[:ERROR_TEXT_LIMIT]}")
                     finished = finished or any(c.get("finish_reason") for c in chunk.get("choices") or [])
                     yield chunk
         except TimeoutError as error:
-            raise ProviderError(504, "timed out", timed_out=True) from error
+            if not finished:
+                raise ProviderError(504, "timed out", timed_out=True) from error
         except (aiohttp.ClientError, ValueError) as error:
-            raise ProviderError(502, f"stream broke: {type(error).__name__}") from error
+            if not finished:
+                raise ProviderError(502, f"stream broke: {type(error).__name__}") from error
         if not finished:
             raise ProviderError(502, "stream ended early")
 
@@ -149,7 +158,7 @@ def build_payload(provider: Provider, model: dict, body: dict) -> dict:
 
 
 def wanted_tokens(body: dict) -> int:
-    return body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS
+    return min(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS, MOST_TOKENS)
 
 
 def _clean_message(message: dict, provider_name: str) -> dict:
@@ -171,7 +180,7 @@ def clean_reply(reply: dict, model: dict, body: dict) -> dict:
     choice = reply["choices"][0]
     content, tool_calls = choice["message"].get("content"), choice["message"].get("tool_calls")
     if not content and not tool_calls:
-        raise ProviderError(502, "empty reply")
+        raise ProviderError(502, "empty reply", provider_is_healthy=True)
     message = {"role": "assistant", "content": content or None}
     if tool_calls:
         message["tool_calls"] = tool_calls

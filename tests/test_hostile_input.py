@@ -35,7 +35,8 @@ def schema_of(**properties) -> dict:
 
 @pytest.mark.parametrize("part", [
     {"$ref": "http://control:8001/admin/api/me"}, {"$ref": "file:///etc/passwd"}, {"pattern": "("}, {"type": "banana"},
-    {"patternProperties": {"^(a+)+$": {}}}, {"unevaluatedProperties": False}, {"enum": ["x" * 60_000]}])
+    {"patternProperties": {"^(a+)+$": {}}}, {"unevaluatedProperties": False},
+    {"$schema": "https://json-schema.org/draft/2020-12/schema"}, {"enum": ["x" * 60_000]}])
 def test_unsafe_schemas_are_refused(part):
     with pytest.raises(GatewayError) as error:
         wanted_schema(schema_of(a=part))
@@ -46,7 +47,8 @@ DOUBLING = {f"a{n}": {"allOf": [{"$ref": f"#/$defs/a{n - 1}"}] * 2} for n in ran
 
 
 @pytest.mark.parametrize("schema", [
-    {"properties": {"a": {"pattern": "^(a|aa)+$"}}}, {"$defs": DOUBLING, "$ref": "#/$defs/a39"}])
+    {"properties": {"a": {"pattern": "^(a|aa)+$"}}}, {"$defs": DOUBLING, "$ref": "#/$defs/a39"},
+    {"$schema": "https://json-schema.org/draft/2020-12/schema", "$defs": DOUBLING, "$ref": "#/$defs/a39"}])
 def test_slow_schemas_are_stopped(schema):
     started = time.perf_counter()
     _, problem = check_json(json.dumps({"a": "a" * 60 + "!"}), schema)

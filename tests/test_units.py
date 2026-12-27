@@ -2,7 +2,7 @@
 import pytest
 
 from gateway.cache import compare_questions, is_cacheable
-from gateway.guardrails import check_json, split_text
+from gateway.guardrails import as_conversation, check_json, shorten, split_text
 from gateway.limits import Spend
 from gateway.pipeline import almost_out_of_budget, pick_variant
 from gateway.providers import clean_usage
@@ -16,7 +16,9 @@ from shared.pii import Redactor
     "9876543210", "98765 43210", "98765-43210", "+91 98765 43210", "+91-9876543210", "919876543210", "09876543210",
     "(987) 654-3210", "987.654.3210", "a.b+c@tomato.co.in", "1234 5678 9012", "234567890123", "2345-6789-0123",
     "ABCDE1234F", "abcde1234f", "९८७६५४३२१०", "९८७६५ ४३२१०", "नौ आठ सात छह पांच चार तीन दो एक शून्य",
-    "nau aath saat chhe paanch char teen do ek shunya", "nine eight seven six five four three two one zero"])
+    "nau aath saat chhe paanch char teen do ek shunya", "98765  43210", "98765\u00a043210", "98765\n43210",
+    "98765 \u2013 43210", "asha at example dot com", "asha [at] example.com", "asha(at)example(dot)co", "asha.k@okaxis",
+    "ABCPE 1234 F", "ABCPE-1234-F", "2345  6789  0123", "nine eight seven six five four three two one zero"])
 def test_personal_data_is_hidden(text):
     redactor = Redactor()
     clean = redactor.redact(f"Hello, it is {text}, thanks")
@@ -42,8 +44,14 @@ def test_same_value_gets_same_label():
     ("Revenue in the first quarter", "Revenue in the third quarter", "different"),
     ("Is the store open on Saturday?", "Is the store open on Sunday?", "unsure"),
     ("Is the store open?", "Is the store open on Sunday?", "unsure"),
-    ("What is machine learning?", "Explain machine learning", "same"),
-    ("How do refunds work?", "How does a refund work?", "same"),
+    ("Convert 10 USD to INR", "Please convert 10 INR to USD", "different"),
+    ("How do I get from Pune to Goa?", "How can I get from Goa to Pune?", "different"),
+    ("Convert -40 Celsius to Fahrenheit", "Convert 40 Celsius to Fahrenheit", "different"),
+    ("What is 10/2?", "What is 10-2?", "different"), ("What is 10 / 2?", "What is 10/2?", "same"),
+    ("What is x - y?", "What is x / y?", "unsure"), ("Explain Windows", "Explain window", "unsure"),
+    ("When was Mahatma Gandhi born?", "Where was Mahatma Gandhi born?", "unsure"),
+    ("What is machine learning?", "Explain machine learning", "unsure"),
+    ("What is the capital of France?", "Please, what is capital of France", "same"),
     ("क्या रिफंड मिलेगा", "क्या रिफंड नहीं मिलेगा", "different")])
 def test_look_alike_questions(first, second, verdict):
     assert compare_questions(first, second) == verdict == compare_questions(second, first)
@@ -72,8 +80,11 @@ def test_json_check(text, problem):
 
 
 def test_long_text_keeps_both_ends():
-    pieces = split_text("start " + "x" * 50_000 + " end")
+    text = "start " + "x" * 50_000 + " end"
+    pieces = shorten(split_text(text))
     assert "start" in pieces[0] and "end" in pieces[-1] and len(pieces) == 12
+    conversation = as_conversation([{"role": "user", "content": text}])
+    assert "start" in conversation and conversation.endswith("end") and len(conversation) < 21_000
 
 
 def test_prompt_variables():

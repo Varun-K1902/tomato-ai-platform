@@ -45,7 +45,7 @@ services:
     depends_on: *after
   agent:
     <<: *app
-    command: uvicorn agent.main:app --host 0.0.0.0 --port 8002 --no-access-log
+    command: uvicorn agent.main:app --host 0.0.0.0 --port 8002 --no-access-log --proxy-headers --forwarded-allow-ips='*'
     ports: ["18002:8002"]
     depends_on: *after
   caddy:

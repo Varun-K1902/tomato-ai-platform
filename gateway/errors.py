@@ -16,12 +16,14 @@ class GatewayError(Exception):
 class ProviderError(Exception):
     """One provider failed. The router decides whether to retry or move on."""
 
-    def __init__(self, status: int, message: str, retry_after: float | None = None, timed_out: bool = False):
+    def __init__(self, status: int, message: str, retry_after: float | None = None, timed_out: bool = False,
+                 provider_is_healthy: bool = False):
         super().__init__(message)
         self.status = status
         self.message = message
         self.retry_after = retry_after
         self.timed_out = timed_out
+        self.provider_is_healthy = provider_is_healthy    # it did answer, so its circuit breaker must not count this
 
     @property
     def is_callers_mistake(self) -> bool:

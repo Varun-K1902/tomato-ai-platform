@@ -16,6 +16,16 @@ async function showList(view) {
         { title: "Policy", cell: (route) => policyName(route.policy) },
         { title: "A/B test", cell: describeAbTest }, { title: "Shadow test", cell: describeShadow },
       ], routes))),
+    el("details", { class: "card" }, el("summary", {}, "Create a route"), form("Create route", [
+      field("Name", el("input", { name: "name", required: true, pattern: "[A-Za-z0-9_.\\-]+", maxlength: "80", autocomplete: "off" }),
+        "Letters, numbers, - and _. Apps send this name as the model."),
+      field("Policy", choice("policy", POLICIES, "cheapest")),
+    ], async (values) => {
+      const name = values.get("name");
+      if (routes.some((route) => route.name === name)) throw new Error(`There is already a route named ${name}.`);
+      await send("PUT", `routes/${encodeURIComponent(name)}`, { policy: values.get("policy") });
+      location.hash = `#/routes/${encodeURIComponent(name)}`;
+    })),
     shadowCard(shadow));
 }
 
@@ -34,7 +44,9 @@ async function showRoute(view, name) {
   if (!route) throw new Error(`There is no route named ${name}.`);
   const onlyThisRoute = (rows) => rows.filter((row) => row.route === name);
   fill(view, el("a", { class: "back", href: "#/routes" }, "All routes"), heading(name),
-    card("Settings", routeForm(route, models)),
+    route.locked && el("p", { class: "problem" }, "Only the admin can change the platform's own routes, because others use them. " +
+      "Create a new route to try an A/B or shadow test."),
+    el("fieldset", { class: "lock", disabled: route.locked }, card("Settings", routeForm(route, models))),
     card("A/B results",
       el("p", { class: "quiet" }, "Every request of this route that was part of an A/B test, including earlier tests."),
       scrollBox("A/B results", abTable(results))),

@@ -19,6 +19,8 @@ class CountOpenRequests:
         self.load = load
 
     async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":  # the app's own start and stop
+            return await self.app(scope, receive, send)
         self.load.open_requests += 1
         try:
             await self.app(scope, receive, send)

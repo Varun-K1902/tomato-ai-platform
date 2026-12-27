@@ -3,33 +3,37 @@ import hmac
 import logging
 import secrets
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path as FilePath
 from typing import Annotated
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+import redis.asyncio as redis
+from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints
 
 from control import mcp_tools, queries
-from control.auth import (COOKIE, SESSION_SECONDS, WRONG_PASSWORDS_PER_MINUTE, check_password, count_for_address,
-                          current_user, limit_by_address, make_cookie)
-from control.changes import POLICIES, Changes
+from control.auth import (COOKIE, SESSION_SECONDS, WRONG_PASSWORDS_PER_MINUTE, check_password, current_user,
+                          make_cookie)
+from control.changes import OWN_ROUTES, POLICIES, Changes
 from shared import settings
+from shared.address_limits import count_for_address, limit_by_address
 from shared.clock import india_today
 from shared.money import nano_to_rupees, rupees_to_nano
 from shared.stores import connect_postgres, connect_redis
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
-STATIC = Path(__file__).parent / "static"
+STATIC = FilePath(__file__).parent / "static"
 HOOK_TEAMS_PER_HOUR = 300        # per address: plenty for a test suite, too few to flood the database
 HOOK_DEFAULT_RPM = 600
 HOOK_ACTOR = "eval hook"
 HOOK_DEFAULT_BUDGET_INR = 25
 MAX_EVAL_MODELS = 4
 MAX_DATASET_ITEMS = 200
+EVAL_GIVE_UP_HOURS = 2            # an older run that never finished must not block new ones
+Name = Annotated[str, Path(pattern=r"^[A-Za-z0-9_.\-]{1,80}$")]   # of a route or prompt, as callers will write it
 POLICY_PATTERN = f"^({'|'.join(POLICIES)})$"
 
 mcp_app = mcp_tools.mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True,
@@ -65,10 +69,13 @@ def with_rupees(row) -> dict:
 
 # ---------- test hooks for the judges (names must stay exactly like this) ----------
 
+Topic = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)]
+
+
 class HookTeam(BaseModel):
     rpm: int | None = Field(None, ge=0, le=1_000_000)
     budget_inr: float | None = Field(None, ge=0, le=1_000_000)
-    blocked_topics: list[str] | None = Field(None, max_length=20)
+    blocked_topics: list[Topic] | None = Field(None, max_length=20)
 
 
 def require_hooks() -> None:
@@ -82,7 +89,7 @@ async def create_eval_team(request: Request, body: HookTeam | None = None):
     await count_for_address(app.state.redis, "hook", request.client.host, 3600)
     body = body or HookTeam()
     budget = HOOK_DEFAULT_BUDGET_INR if body.budget_inr is None else body.budget_inr
-    topics = [topic.strip() for topic in body.blocked_topics or [] if topic.strip()]
+    topics = [topic for topic in body.blocked_topics or [] if topic]
     _, key = await app.state.changes.create_team(
         HOOK_ACTOR, f"eval-{secrets.token_hex(5)}", HOOK_DEFAULT_RPM if body.rpm is None else body.rpm,
         source="eval_hook", budget_nano=rupees_to_nano(budget), blocked_topics=topics)
@@ -194,7 +201,7 @@ class TeamChange(BaseModel):
     policy: str = Field("cheapest", pattern=POLICY_PATTERN)
     budget_inr: float | None = Field(None, ge=0, le=1_000_000)
     token_budget: int | None = Field(None, ge=0)
-    blocked_topics: list[str] = Field(default_factory=list, max_length=20)
+    blocked_topics: list[Topic] = Field(default_factory=list, max_length=20)
     cache_enabled: bool = True
     cache_threshold: float = Field(0.90, ge=0, le=1)
     cache_ttl_seconds: int = Field(3600, ge=1, le=30 * 86400)
@@ -265,12 +272,13 @@ async def models(_: str = Depends(current_user)):
 
 
 @app.get("/admin/api/routes")
-async def routes(_: str = Depends(current_user)):
-    return [dict(row) for row in await app.state.postgres.fetch("SELECT * FROM routes ORDER BY name")]
+async def routes(user: str = Depends(current_user)):
+    return [dict(row) | {"locked": row["name"] in OWN_ROUTES and user != "admin"}
+            for row in await app.state.postgres.fetch("SELECT * FROM routes ORDER BY name")]
 
 
 @app.put("/admin/api/routes/{name}")
-async def change_route(name: str, body: RouteChange, user: str = Depends(current_user)):
+async def change_route(name: Name, body: RouteChange, user: str = Depends(current_user)):
     if bool(body.ab_model_a) != bool(body.ab_model_b):
         raise HTTPException(400, "An A/B test needs both models.")
     await app.state.changes.update_route(user, name, body.model_dump())
@@ -312,7 +320,7 @@ async def prompts(_: str = Depends(current_user)):
 
 
 @app.post("/admin/api/prompts/{name}/versions")
-async def add_version(name: str, body: NewVersion, user: str = Depends(current_user)):
+async def add_version(name: Name, body: NewVersion, user: str = Depends(current_user)):
     return {"version": await app.state.changes.add_prompt_version(user, name, body.template)}
 
 
@@ -377,21 +385,30 @@ async def evals(_: str = Depends(current_user)):
 @app.post("/admin/api/evals")
 async def start_eval(body: NewEval, user: str = Depends(current_user)):
     db = app.state.postgres
-    if await db.fetchval("SELECT count(*) FROM eval_runs WHERE status IN ('queued', 'running')") >= 2:
+    waiting = await db.fetchval(
+        """SELECT count(*) FROM eval_runs WHERE status IN ('queued', 'running')
+           AND created_at > now() - make_interval(hours => $1)""", EVAL_GIVE_UP_HOURS)
+    if waiting >= 2:
         raise HTTPException(429, "Two evals are already waiting or running. Please let one finish.")
     known = await db.fetchval("SELECT count(*) FROM prompt_versions WHERE prompt_name = $1 AND version = ANY($2)",
                               body.prompt_name, body.versions)
     if known != len(set(body.versions)):
         raise HTTPException(404, "One of these prompt versions does not exist.")
-    if await db.fetchval("SELECT count(*) FROM models WHERE name = ANY($1)", body.models) != len(set(body.models)):
-        raise HTTPException(404, "One of these models does not exist.")
+    usable = await db.fetchval("SELECT count(*) FROM models WHERE name = ANY($1) AND provider = ANY($2)",
+                               body.models, await gateway_providers())
+    if usable != len(set(body.models)):
+        raise HTTPException(400, "One of these models does not exist, or its provider has no key.")
     if not await db.fetchval("SELECT 1 FROM datasets WHERE name = $1", body.dataset_name):
         raise HTTPException(404, "No such dataset.")
     run_id = await db.fetchval(
         """INSERT INTO eval_runs (prompt_name, versions, models, dataset_name, created_by)
            VALUES ($1, $2, $3, $4, $5) RETURNING id""",
         body.prompt_name, sorted(set(body.versions)), sorted(set(body.models)), body.dataset_name, user)
-    await app.state.redis.xadd("evals", {"data": f'{{"run_id": {run_id}}}'})
+    try:
+        await app.state.redis.xadd("evals", {"data": f'{{"run_id": {run_id}}}'})
+    except redis.RedisError as error:
+        await db.execute("UPDATE eval_runs SET status = 'failed', error = 'could not be queued' WHERE id = $1", run_id)
+        raise HTTPException(503, "The eval could not be queued. Please try again in a minute.") from error
     await app.state.changes.log(user, "start eval", body.prompt_name, {"run": run_id})
     return {"id": run_id}
 
