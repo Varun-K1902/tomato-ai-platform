@@ -15,6 +15,9 @@ GROUP = "trace-worker"
 USAGE_EVERY_SECONDS = 5
 CLEAN_EVERY_SECONDS = 3600
 KEEP_TRACES_DAYS = 60
+# The records themselves are the problem. Trying the same batch again would fail forever.
+# CardinalityViolation: two votes for one reply in the same batch.
+BAD_RECORDS = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, asyncpg.CardinalityViolationError)
 
 INSERT_TRACES = "INSERT INTO traces SELECT * FROM jsonb_populate_recordset(NULL::traces, $1) ON CONFLICT DO NOTHING"
 INSERT_FEEDBACK = """
@@ -27,9 +30,7 @@ async def save(postgres: asyncpg.Pool, stream: str, records: list[dict]) -> None
     sql = INSERT_TRACES if stream == "traces" else INSERT_FEEDBACK
     try:
         await postgres.execute(sql, records)
-    except asyncpg.DataError:
-        await save_one_by_one(postgres, sql, records)
-    except asyncpg.IntegrityConstraintViolationError:
+    except BAD_RECORDS:
         await save_one_by_one(postgres, sql, records)
 
 
@@ -38,7 +39,7 @@ async def save_one_by_one(postgres: asyncpg.Pool, sql: str, records: list[dict])
     for record in records:
         try:
             await postgres.execute(sql, [record])
-        except (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError) as error:
+        except BAD_RECORDS as error:
             log.error("Skipped a bad record: %s", error)
 
 

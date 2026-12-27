@@ -12,6 +12,7 @@ import aiohttp
 
 from gateway.errors import ProviderError
 from shared import settings
+from shared.clean_text import without_broken_characters
 
 DEFAULT_MAX_TOKENS = 1024
 THINKING_HEADROOM = 512       # extra tokens so a "thinking" model still has room for its answer
@@ -81,7 +82,7 @@ class ProviderClient:
             raise ProviderError(502, f"connection failed: {type(error).__name__}") from error
         self._raise_for_status(response.status, text, response.headers)
         try:
-            return clean_reply(json.loads(text), model, body)
+            return clean_reply(without_broken_characters(json.loads(text)), model, body)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ProviderError(502, "reply was not in the expected format") from error
 

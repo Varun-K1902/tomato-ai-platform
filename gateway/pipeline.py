@@ -21,6 +21,7 @@ from gateway.record import RequestRecord
 from gateway.request_body import fill_in_prompt, redact_messages, user_texts, validate
 from gateway.router import Router, cost_of, estimate_cost
 from gateway.streaming import DONE, StreamCleaner, error_event, public_usage, sse
+from shared.clean_text import without_broken_characters
 from shared.keys import hash_key
 from shared.money import nano_to_rupees
 from shared.pii import Redactor
@@ -113,7 +114,7 @@ class ChatPipeline:
         if not size.isdigit() or int(size) > MAX_BODY_BYTES or len(await request.body()) > MAX_BODY_BYTES:
             raise GatewayError(413, "request_too_large", f"The request body may have at most {MAX_BODY_BYTES:,} bytes.")
         try:
-            body = await request.json()
+            body = without_broken_characters(await request.json())
         except (ValueError, RecursionError) as error:  # RecursionError: thousands of brackets inside each other
             raise GatewayError(400, "invalid_json", "The request body is not valid JSON.") from error
         if not isinstance(body, dict):
@@ -235,7 +236,7 @@ class ChatPipeline:
         return self._event_stream(self._forward(plan, record, model, first, rest), record)
 
     async def _forward(self, plan: Plan, record: RequestRecord, model: dict, first: list[dict],
-                       rest: AsyncIterator[dict]) -> AsyncIterator[str]:
+                       rest: AsyncIterator[dict]) -> AsyncIterator[bytes]:
         cleaner = StreamCleaner(record.trace_id, model["name"])
         finished = False
         try:
@@ -289,7 +290,7 @@ class ChatPipeline:
         return JSONResponse(content, headers=headers)
 
     @staticmethod
-    async def _replay(plan: Plan, record: RequestRecord, reply: dict) -> AsyncIterator[str]:
+    async def _replay(plan: Plan, record: RequestRecord, reply: dict) -> AsyncIterator[bytes]:
         cleaner = StreamCleaner(record.trace_id, reply["model"])
         for chunk in cleaner.replay(reply):
             yield sse(chunk)
@@ -298,7 +299,7 @@ class ChatPipeline:
         yield DONE
 
     @staticmethod
-    def _event_stream(events: AsyncIterator[str], record: RequestRecord) -> StreamingResponse:
+    def _event_stream(events: AsyncIterator[bytes], record: RequestRecord) -> StreamingResponse:
         headers = record.headers() | {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
         return StreamingResponse(events, media_type="text/event-stream", headers=headers)
 

@@ -3,12 +3,13 @@ import json
 import time
 from collections.abc import Iterator
 
-DONE = "data: [DONE]\n\n"
+DONE = b"data: [DONE]\n\n"
 REPLAY_CHARS = 40
 
 
-def sse(data: dict) -> str:
-    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+def sse(data: dict) -> bytes:
+    # errors="replace": a provider may cut an emoji in half, and that must not break the stream
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n".encode(errors="replace")
 
 
 class StreamCleaner:
@@ -73,5 +74,5 @@ def public_usage(usage: dict) -> dict:
     return {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
 
 
-def error_event(message: str) -> str:
+def error_event(message: str) -> bytes:
     return sse({"error": {"message": message, "type": "api_error", "param": None, "code": "stream_interrupted"}})

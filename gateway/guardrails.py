@@ -1,6 +1,7 @@
 """Blocked topics and JSON checks. (Personal data is handled in shared/pii.py.)"""
 import json
 import re
+import time
 
 import jsonschema
 import numpy as np
@@ -17,6 +18,9 @@ PIECE_CHARS = 400          # long messages are checked in pieces, so a topic can
 MAX_PIECES = 12
 ERROR_LIMIT = 400
 PATTERN_SECONDS = 0.1
+SCHEMA_SECONDS = 0.5       # a tiny schema can point to itself many times and mean years of work
+MAX_SCHEMA_CHARS = 50_000
+UNSUPPORTED = ("patternProperties", "unevaluatedProperties", "unevaluatedItems")   # they skip our time limit
 
 
 class TopicPolicy:
@@ -65,7 +69,7 @@ def split_text(text: str) -> list[str]:
 
 def bad_schema() -> GatewayError:
     return GatewayError(400, "invalid_schema", "response_format.json_schema.schema is not a valid schema. "
-                                               "References must start with '#', and patternProperties is not supported.")
+                                               f"References must start with '#', and these are not supported: {', '.join(UNSUPPORTED)}.")
 
 
 def wanted_schema(body: dict) -> dict | None:
@@ -76,6 +80,8 @@ def wanted_schema(body: dict) -> dict | None:
     if response_format.get("type") != "json_schema":
         return None
     schema = (response_format.get("json_schema") or {}).get("schema")
+    if len(json.dumps(schema)) > MAX_SCHEMA_CHARS:
+        raise GatewayError(400, "invalid_schema", f"The JSON schema may have at most {MAX_SCHEMA_CHARS:,} characters.")
     try:
         jsonschema.validators.validator_for(schema).check_schema(schema)
         _refuse_unsafe_parts(schema)
@@ -94,8 +100,8 @@ def _refuse_unsafe_parts(part) -> None:
     for name in ("$ref", "$dynamicRef"):
         if isinstance(part.get(name), str) and not part[name].startswith("#"):
             raise ValueError(name)
-    if "patternProperties" in part:
-        raise ValueError("patternProperties")
+    if any(name in part for name in UNSUPPORTED):
+        raise ValueError("unsupported")
     if isinstance(part.get("pattern"), str):
         regex.compile(part["pattern"])
     for item in part.values():
@@ -109,9 +115,20 @@ def _check_pattern(_, pattern: str, value, __):
 
 
 def _validator(schema: dict):
+    """The normal jsonschema checks, but they raise TimeoutError when all of them together take too long."""
+    stop_at = time.monotonic() + SCHEMA_SECONDS
+
+    def with_time_limit(check):
+        def run(validator, rule, value, part):
+            if time.monotonic() > stop_at:
+                raise TimeoutError
+            yield from check(validator, rule, value, part) or ()
+        return run
+
     default = jsonschema.validators.validator_for(schema)
+    checks = {name: with_time_limit(check) for name, check in (default.VALIDATORS | {"pattern": _check_pattern}).items()}
     # The empty registry knows no other documents and never downloads one.
-    return jsonschema.validators.extend(default, {"pattern": _check_pattern})(schema, registry=referencing.Registry())
+    return jsonschema.validators.extend(default, checks)(schema, registry=referencing.Registry())
 
 
 def check_json(text: str, schema: dict) -> tuple[str, str | None]:
@@ -129,7 +146,7 @@ def check_json(text: str, schema: dict) -> tuple[str, str | None]:
     except (referencing.exceptions.Unresolvable, RecursionError) as problem:
         raise bad_schema() from problem
     except TimeoutError:
-        return text, "a pattern in the schema took too long to check"
+        return text, "checking it against this schema took too long"
     if error:
         place = "/".join(str(part) for part in error.absolute_path) or "the top level"
         return text, f"at {place}: {error.message}"[:ERROR_LIMIT]

@@ -1,13 +1,15 @@
 """One request must never be able to freeze the gateway or make it open other addresses."""
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from gateway.errors import GatewayError
 from gateway.guardrails import check_json, wanted_schema
+from gateway.streaming import sse
 from shared.pii import Redactor
-from tests.helpers import chat, http, new_key
+from tests.helpers import admin, chat, http, new_key, text_of, trace_of
 
 LONG = 200_000
 
@@ -33,16 +35,21 @@ def schema_of(**properties) -> dict:
 
 @pytest.mark.parametrize("part", [
     {"$ref": "http://control:8001/admin/api/me"}, {"$ref": "file:///etc/passwd"}, {"pattern": "("}, {"type": "banana"},
-    {"patternProperties": {"^(a+)+$": {}}}])
+    {"patternProperties": {"^(a+)+$": {}}}, {"unevaluatedProperties": False}, {"enum": ["x" * 60_000]}])
 def test_unsafe_schemas_are_refused(part):
     with pytest.raises(GatewayError) as error:
         wanted_schema(schema_of(a=part))
     assert error.value.status == 400
 
 
-def test_slow_pattern_is_stopped():
+DOUBLING = {f"a{n}": {"allOf": [{"$ref": f"#/$defs/a{n - 1}"}] * 2} for n in range(1, 40)} | {"a0": {}}
+
+
+@pytest.mark.parametrize("schema", [
+    {"properties": {"a": {"pattern": "^(a|aa)+$"}}}, {"$defs": DOUBLING, "$ref": "#/$defs/a39"}])
+def test_slow_schemas_are_stopped(schema):
     started = time.perf_counter()
-    _, problem = check_json(json.dumps({"a": "a" * 60 + "!"}), {"properties": {"a": {"pattern": "^(a|aa)+$"}}})
+    _, problem = check_json(json.dumps({"a": "a" * 60 + "!"}), schema)
     assert "too long" in problem and time.perf_counter() - started < 1
 
 
@@ -71,3 +78,26 @@ def test_huge_and_deep_requests_get_a_clear_error():
     deep = http.post("/v1/chat/completions", content="[" * 100_000, headers={"Authorization": f"Bearer {key}"})
     assert deep.status_code == 400 and deep.json()["error"]["code"] == "invalid_json"
     assert chat(key, "still here").status_code == 200
+
+
+def test_half_an_emoji_does_not_stop_the_traces():
+    key = new_key()
+    body = r'{"model": "auto", "messages": [{"role": "user", "content": "hi \ud83d and \u0000zero"}]}'
+    reply = http.post("/v1/chat/completions", content=body, headers={"Authorization": f"Bearer {key}"})
+    assert "hi ? and zero" in text_of(reply)
+    assert "hi ? and zero" in trace_of(admin(), reply)["request_text"]
+    assert trace_of(admin(), chat(key, "the next one"))
+
+
+def test_half_an_emoji_from_a_provider_does_not_break_a_stream():
+    assert sse({"content": "\ud83d ok"}) == b'data: {"content": "? ok"}\n\n'
+
+
+def test_many_votes_at_once_do_not_stop_the_traces():
+    key = new_key()
+    headers = {"Authorization": f"Bearer {key}"}
+    vote = {"trace_id": chat(key).headers["X-Tomato-Trace-Id"], "score": 1}
+    with ThreadPoolExecutor(8) as pool:
+        votes = list(pool.map(lambda _: http.post("/v1/feedback", json=vote, headers=headers), range(24)))
+    assert {reply.status_code for reply in votes} == {200}
+    assert trace_of(admin(), chat(key, "after the votes"))

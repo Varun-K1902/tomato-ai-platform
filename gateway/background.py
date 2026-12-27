@@ -5,6 +5,8 @@ import logging
 
 import redis.asyncio as redis
 
+from shared.clean_text import without_broken_characters
+
 log = logging.getLogger("gateway.background")
 MAX_WAITING = 10_000         # traces kept in memory while Redis is away. More are dropped and counted.
 RETRY_SECONDS = 1
@@ -23,6 +25,7 @@ class Background:
     def publish(self, stream: str, message: dict) -> None:
         """Add to the in-memory queue and return at once. The hot path ends here."""
         try:
+            message = without_broken_characters(message)
             self.queue.put_nowait((stream, json.dumps(message, ensure_ascii=False)))
         except asyncio.QueueFull:
             self.dropped += 1
@@ -59,6 +62,10 @@ class Background:
         except redis.RedisError:
             log.error("Redis unavailable, %s records are waiting", len(batch) + self.queue.qsize())
             return False
+        except Exception:  # sending this batch again cannot help, and one bad record must not stop all later ones
+            self.dropped += len(batch)
+            log.exception("Dropped %s records that cannot be sent", len(batch))
+            return True
 
     async def close(self) -> None:
         """Send what is left before shutting down."""
